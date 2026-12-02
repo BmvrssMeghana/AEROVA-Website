@@ -10,21 +10,21 @@ The ORM targets `aerova_website`. Do not run Alembic migrations against the exis
 
 ## Run the app without Docker
 
-PowerShell 5.1 commands for an existing checkout:
+First configure the root `.env` from `.env.example` with the PostgreSQL credentials for database `aerova`, schema `aerova_website`, and a local `AEROVA_SECRET_KEY`. Do not paste the example `<user>:<password>` URL literally. The commands below use the connection settings loaded from `.env`.
 
-```powershell
+Windows Command Prompt commands:
+
+```cmd
 # Terminal 1: backend
-Set-Location "D:\Meghana Projects\AEROVA\AEROVA\backend"
-$env:DATABASE_URL = "postgresql+psycopg://<user>:<password>@localhost:5432/aerova"
-$env:AEROVA_DB_SCHEMA = "aerova_website"
-$env:AEROVA_SECRET_KEY = "replace-with-a-long-local-secret"
-$env:CORS_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173"
+cd /d "D:\Meghana Projects\AEROVA\AEROVA\backend"
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 # Terminal 2: frontend
-Set-Location "D:\Meghana Projects\AEROVA\AEROVA"
+cd /d "D:\Meghana Projects\AEROVA\AEROVA"
 npm run dev
 ```
+
+These commands assume Command Prompt is open. If using PowerShell instead, use `Set-Location` in place of `cd /d`. Do not enter PowerShell `$env:NAME = ...` commands in Command Prompt.
 
 If the virtual environment does not exist yet, run `py -m venv .venv` and `.\.venv\Scripts\python.exe -m pip install -r requirements.txt` from the backend directory. If npm dependencies are missing, run `npm install` from the frontend directory. If port 8000 is already occupied, reuse the running service or stop its owning terminal with `Ctrl+C` before starting another backend. The API must be restarted after code changes; Vite refreshes the frontend during development.
 
