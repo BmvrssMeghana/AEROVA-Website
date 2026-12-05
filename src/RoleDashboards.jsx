@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity, AlertCircle, ArrowLeft, ArrowRight, Bell, Building2, CheckCircle2,
-  ClipboardList, Droplets, FileText, Gauge, LogOut, MapPin, Plus, Radio,
+  ClipboardList, Droplets, Gauge, LogOut, MapPin, Plus, Radio,
   Search, Users, Waves, Eye, ShieldAlert, Settings2
 } from 'lucide-react';
 import './RoleDashboards.css';
@@ -216,18 +216,27 @@ function Status({ children }) {
 export function AdminConsole({ token, user, onLogout }) {
   const nav = [
     ['overview', 'Overview', Gauge],
-    ['customers', 'Customers', Building2],
-    ['projects', 'Projects', ClipboardList],
+    ['customers_projects', 'Customers & Projects', Building2],
+    ['services', 'Services', Waves],
     ['users', 'People', Users],
     ['health', 'Platform health', Activity]
   ];
 
   const [active, setActive] = useState('overview');
   const [data, setData] = useState(null);
+  const [serviceData, setServiceData] = useState({ categories: [], providers: [], requests: [] });
   const [rows, setRows] = useState([]);
+  const [customerRecords, setCustomerRecords] = useState([]);
+  const [projectRecords, setProjectRecords] = useState([]);
   const [search, setSearch] = useState('');
   const [error, setError] = useState('');
   const [showAddCustomer, setShowAddCustomer] = useState(false);
+  const [showAddPerson, setShowAddPerson] = useState(false);
+  const [personToAssign, setPersonToAssign] = useState(null);
+  const [personRole, setPersonRole] = useState('SITE_MANAGER');
+  const [personOrganizationId, setPersonOrganizationId] = useState('');
+  const [personProjectId, setPersonProjectId] = useState('');
+  const [assignmentProjectIds, setAssignmentProjectIds] = useState([]);
   const [viewCustomer, setViewCustomer] = useState(null);
   const [readOnlyProject, setReadOnlyProject] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -236,9 +245,25 @@ export function AdminConsole({ token, user, onLogout }) {
     setError('');
     try {
       if (active === 'overview') setData(await request('/platform/overview', token));
-      else if (active === 'customers') setRows(await request('/platform/customers', token));
-      else if (active === 'projects') setRows(await request('/platform/projects', token));
-      else if (active === 'users') setRows(await request('/platform/users', token));
+      else if (active === 'customers_projects') {
+        const [customers, projects] = await Promise.all([
+          request('/platform/customers', token),
+          request('/platform/projects', token)
+        ]);
+        setCustomerRecords(customers);
+        setProjectRecords(projects);
+      }
+      else if (active === 'services') setServiceData(await request('/platform/services', token));
+      else if (active === 'users') {
+        const [people, customers, projects] = await Promise.all([
+          request('/platform/users', token),
+          request('/platform/customers', token),
+          request('/platform/projects', token)
+        ]);
+        setRows(people);
+        setCustomerRecords(customers);
+        setProjectRecords(projects);
+      }
       else if (active === 'health') setData(await request('/platform/health', token));
     } catch (e) {
       setError(e.message);
@@ -252,6 +277,13 @@ export function AdminConsole({ token, user, onLogout }) {
   const filtered = useMemo(() => (
     rows.filter(r => JSON.stringify(r).toLowerCase().includes(search.toLowerCase()))
   ), [rows, search]);
+  const filteredCustomers = useMemo(() => (
+    customerRecords.filter(row => JSON.stringify(row).toLowerCase().includes(search.toLowerCase()))
+  ), [customerRecords, search]);
+  const filteredProjects = useMemo(() => (
+    projectRecords.filter(row => JSON.stringify(row).toLowerCase().includes(search.toLowerCase()))
+  ), [projectRecords, search]);
+  const availablePersonProjects = projectRecords.filter(project => project.organization_id === personOrganizationId);
 
   async function changeUserStatus(row, status) {
     const reason = window.prompt(`Reason for setting ${row.name} to ${status.toLowerCase()}:`);
@@ -301,6 +333,29 @@ export function AdminConsole({ token, user, onLogout }) {
     }
   }
 
+  async function updateServiceRecord(path, method, body, successMessage) {
+    setBusy(true);
+    try {
+      await request(path, token, { method, body: JSON.stringify(body) });
+      setError(successMessage);
+      await load();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function assignServiceRequest(serviceRequest, providerServiceId) {
+    if (!providerServiceId) return;
+    updateServiceRecord(
+      `/platform/service-requests/${serviceRequest.id}/assign`,
+      'POST',
+      { provider_service_id: providerServiceId },
+      'Provider assignment saved.'
+    );
+  }
+
   async function createCustomer(e) {
     e.preventDefault();
     setBusy(true);
@@ -333,13 +388,79 @@ export function AdminConsole({ token, user, onLogout }) {
     }
   }
 
-  const customerRows = filtered.map(r => ({
+  function openAddPerson() {
+    const organization = customerRecords.find(row => row.status === 'ACTIVE');
+    setPersonRole('SITE_MANAGER');
+    setPersonOrganizationId(organization?.id || '');
+    setPersonProjectId(projectRecords.find(project => project.organization_id === organization?.id)?.id || '');
+    setShowAddPerson(true);
+  }
+
+  function openManageAssignments(person) {
+    const organizationId = person.organizations?.[0]?.id || person.projects?.[0]?.organization_id || '';
+    setPersonToAssign(person);
+    setPersonRole(person.role);
+    setPersonOrganizationId(organizationId);
+    setAssignmentProjectIds(person.projects?.filter(project => project.organization_id === organizationId).map(project => project.id) || []);
+  }
+
+  async function createPerson(e) {
+    e.preventDefault();
+    setBusy(true);
+    const f = new FormData(e.currentTarget);
+    try {
+      const result = await request('/platform/invitations', token, {
+        method: 'POST',
+        body: JSON.stringify({
+          email: f.get('email'),
+          organization_id: personOrganizationId,
+          role: personRole,
+          site_id: ['SITE_MANAGER', 'WATER_DRIVER'].includes(personRole) ? personProjectId : null
+        })
+      });
+      setError(
+        result.development_token
+          ? `Invitation created. Activation link: ${window.location.origin}/?invite=${encodeURIComponent(result.development_token)}`
+          : 'Invitation created. Email delivery is not configured.'
+      );
+      setShowAddPerson(false);
+      await load();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function savePersonAssignments(e) {
+    e.preventDefault();
+    if (!personToAssign) return;
+    setBusy(true);
+    try {
+      await request(`/platform/users/${personToAssign.id}/assignments`, token, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          organization_id: personOrganizationId,
+          site_ids: personRole === 'CUSTOMER_MANAGER' ? [] : assignmentProjectIds
+        })
+      });
+      setError('Business and project access updated.');
+      setPersonToAssign(null);
+      await load();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const customerRows = filteredCustomers.map(r => ({
     id: r.id,
     cells: [
       <b key="name">{r.name}</b>,
       r.contact_name || '—',
       r.contact_email || '—',
-      r.start_date || '—',
+      r.created_at?.slice(0, 10) || '—',
       r.active_projects,
       r.site_managers,
       r.water_drivers,
@@ -360,38 +481,46 @@ export function AdminConsole({ token, user, onLogout }) {
     ]
   }));
 
-  const projectRows = filtered.map(r => ({
+  const projectRows = filteredProjects.map(r => ({
     id: r.id,
     cells: [
       <b key="name">{r.name}</b>,
       r.customer,
       r.location || '—',
-      r.site_manager || 'Unassigned',
       <Status key="status">{r.status}</Status>,
-      r.created_at?.slice(0, 10),
+      <span key="scope"><b>{r.zones} zones</b><small>{r.sensors} sensors · {r.devices} devices · {r.devices_seen_recently} seen recently</small></span>,
+      <span key="monitoring"><b>{r.readings} stored readings</b><small>{r.latest_reading_at ? new Date(r.latest_reading_at).toLocaleString() : 'No readings'} · {r.latest_reading_source || 'Source not recorded'} · {r.configured_thresholds} thresholds</small></span>,
+      <span key="response"><b>{r.active_alerts} active alerts</b><small>{r.active_interventions} active interventions · Controls: {r.control_modes?.length ? r.control_modes.join(', ') : 'none active'}</small></span>,
+      <span key="resources"><b>{r.equipment} equipment · {r.water_tasks} water tasks</b><small>{r.open_service_requests} open service requests</small></span>,
+      r.site_manager || 'Unassigned',
+      r.start_date?.slice(0, 10) || '—',
       <button key="view" className="role-link" onClick={() => openReadOnlyProject(r)}>
         <Eye size={14} /> Read-only view
       </button>
     ]
   }));
 
-  const userRows = filtered.map(r => ({
+  const userRows = filtered.filter(r => r.role !== 'AEROVA_ADMIN').map(r => ({
     id: `${r.id}-${r.customer}`,
     cells: [
       <b key="name">{r.name}</b>,
       r.email,
-      r.customer,
-      r.role.replaceAll('_', ' '),
+      <span key="assignments" className="people-assignment-cell">
+        <b>{r.organizations?.map(organization => organization.name).join(', ') || 'No business assigned'}</b>
+        <small>{r.role === 'CUSTOMER_MANAGER' ? 'All projects in assigned businesses' : r.projects?.map(project => project.name).join(', ') || 'No projects assigned'}</small>
+      </span>,
+      String(r.role || 'UNKNOWN').replaceAll('_', ' '),
       <Status key="status">{r.status}</Status>,
       r.last_login_at ? new Date(r.last_login_at).toLocaleString() : 'Never',
-      <select
-        key="account"
-        value={r.status}
-        onChange={e => changeUserStatus(r, e.target.value)}
-      >
-        <option>ACTIVE</option>
-        <option>DISABLED</option>
-      </select>
+      <div key="actions" className="table-actions">
+        {r.role !== 'AEROVA_ADMIN' && (
+          <button className="role-link" onClick={() => openManageAssignments(r)}>Manage access</button>
+        )}
+        <select value={r.status} onChange={e => changeUserStatus(r, e.target.value)}>
+          <option>ACTIVE</option>
+          <option>DISABLED</option>
+        </select>
+      </div>
     ]
   }));
 
@@ -406,28 +535,32 @@ export function AdminConsole({ token, user, onLogout }) {
       token={token}
       onResult={hit => {
         if (hit.target === 'users') setActive('users');
-        else if (hit.target === 'customers') setActive('customers');
-        else if (hit.target === 'projects') setActive('projects');
+        else if (hit.target === 'customers' || hit.target === 'projects') setActive('customers_projects');
         else setActive('overview');
       }}
     >
-      <div className="role-actions">
-        {['customers', 'projects', 'users'].includes(active) && (
+      <div className={`role-actions ${active === 'services' ? 'role-actions--right' : ''}`}>
+        {['customers_projects', 'users'].includes(active) && (
           <label className="role-search">
             <Search size={16} />
             <input
-              placeholder={`Filter ${active}...`}
+              placeholder={active === 'users' ? 'Filter people...' : 'Filter customers and projects...'}
               value={search}
               onChange={e => setSearch(e.target.value)}
             />
           </label>
         )}
-        {active === 'customers' && (
+        {active === 'customers_projects' && (
           <button className="role-primary" onClick={() => setShowAddCustomer(true)}>
             <Plus size={16} /> Add customer
           </button>
         )}
-        {active === 'health' && (
+        {active === 'users' && (
+          <button className="role-primary" onClick={openAddPerson}>
+            <Plus size={16} /> Add person
+          </button>
+        )}
+        {['services'].includes(active) && (
           <button className="role-secondary" onClick={load}>
             Refresh status
           </button>
@@ -439,13 +572,30 @@ export function AdminConsole({ token, user, onLogout }) {
       {active === 'overview' && (
         <>
           <div className="role-stats">
-            <Stat label="Customer businesses" value={data?.total_customers} icon={Building2} />
+            <Stat label="Customer organisations" value={data?.total_customers} icon={Building2} />
+            <Stat label="Total projects" value={data?.total_projects} icon={ClipboardList} />
             <Stat label="Active projects" value={data?.active_projects} icon={ClipboardList} />
-            <Stat label="Customer Managers" value={data?.customer_managers} icon={Users} />
-            <Stat label="Site Managers" value={data?.site_managers} icon={Users} />
-            <Stat label="Water Drivers" value={data?.water_drivers} icon={Droplets} />
-            <Stat label="Active drivers" value={data?.active_water_drivers} icon={CheckCircle2} />
-            <Stat label="Critical projects" value={data?.critical_alert_sites} icon={AlertCircle} />
+            <Stat label="Service providers" value={data?.service_providers} icon={Building2} />
+            <Stat label="Open service requests" value={data?.open_service_requests} icon={ClipboardList} />
+            <Stat label="Service activity" value={data?.service_activity} icon={Activity} />
+            <Stat label="Business transactions" value={data?.business_transactions} icon={Gauge} />
+            <Stat
+              label="Settled business transactions"
+              value={data?.revenue != null
+                ? `${data.revenue_currency === 'INR' ? '₹' : `${data.revenue_currency} `}${Number(data.revenue).toLocaleString()}`
+                : '—'}
+              icon={Gauge}
+              foot={data?.revenue_currency ? `Currency: ${data.revenue_currency}` : 'Totals shown per currency in transaction records'}
+            />
+            <Stat
+              label="Recorded water usage"
+              value={data?.water_usage_litres != null ? `${Number(data.water_usage_litres).toLocaleString()} L` : '—'}
+              icon={Droplets}
+              foot={data?.water_usage_by_source?.map((row) => `${row.source}: ${Number(row.quantity_litres).toLocaleString()} L`).join(' · ') || 'Recorded resource events'}
+            />
+            <Stat label="Deployed equipment" value={data?.deployed_equipment} icon={Settings2} />
+            <Stat label="Active interventions" value={data?.active_interventions} icon={Activity} />
+            <Stat label="Active alerts" value={data?.active_alerts} icon={AlertCircle} />
           </div>
 
           <section className="role-panel">
@@ -469,33 +619,104 @@ export function AdminConsole({ token, user, onLogout }) {
         </>
       )}
 
-      {active === 'customers' && (
-        <section className="role-panel">
-          <h2>Customer organizations</h2>
-          <Table
-            columns={['Customer', 'Contact person', 'Email', 'Registered', 'Projects', 'Managers', 'Drivers', 'Status', 'Actions']}
-            rows={customerRows}
-            empty="No customer accounts found."
-          />
-        </section>
+      {active === 'customers_projects' && (
+        <>
+          <section className="role-panel">
+            <h2>Customer organizations</h2>
+            <Table
+              columns={['Customer', 'Contact person', 'Email', 'Registered', 'Projects', 'Managers', 'Drivers', 'Status', 'Actions']}
+              rows={customerRows}
+              empty="No customer accounts found."
+            />
+          </section>
+          <section className="role-panel">
+            <h2>Cross-customer projects</h2>
+            <Table
+              columns={['Project', 'Customer', 'Location', 'Status', 'Zones / devices', 'Monitoring / thresholds', 'Alerts / interventions / controls', 'Equipment / water / services', 'Site manager', 'Start date', 'Administrative Access']}
+              rows={projectRows}
+              empty="No projects found across organizations."
+            />
+          </section>
+        </>
       )}
 
-      {active === 'projects' && (
-        <section className="role-panel">
-          <h2>Cross-customer projects</h2>
-          <Table
-            columns={['Project', 'Customer', 'Location', 'Assigned Site Manager', 'Status', 'Start date', 'Administrative Access']}
-            rows={projectRows}
-            empty="No projects found across organizations."
-          />
-        </section>
+      {active === 'services' && (
+        <>
+          <section className="role-panel">
+            <h2>Service providers and availability</h2>
+            <Table
+              columns={['Provider', 'Service', 'Category', 'Capacity / rate', 'Availability', 'Provider status']}
+              rows={serviceData.providers.map((provider, index) => ({
+                id: provider.provider_service_id || `${provider.id}-${index}`,
+                cells: [
+                  <span key="provider" className="service-provider-cell"><b>{provider.organization_name}</b><small>{provider.city || 'Coverage not set'} · {provider.verification_status}</small></span>,
+                  provider.service_name || 'No service offering',
+                  provider.category_name || '—',
+                  provider.provider_service_id
+                    ? `${provider.capacity ?? '—'} ${provider.capacity_unit || ''} · ${provider.base_rate != null ? `${provider.base_rate} ${provider.rate_unit || ''}` : 'Rate not set'}`
+                    : '—',
+                  provider.provider_service_id ? (
+                    <select key="availability" value={provider.availability_status || 'UNAVAILABLE'} disabled={busy} onChange={e => updateServiceRecord(
+                      `/platform/provider-services/${provider.provider_service_id}`,
+                      'PATCH',
+                      { availability_status: e.target.value },
+                      'Provider service availability updated.'
+                    )}>
+                      {['AVAILABLE', 'LIMITED', 'UNAVAILABLE'].map(status => <option key={status}>{status}</option>)}
+                    </select>
+                  ) : '—',
+                  <select key="provider-status" value={provider.provider_status} disabled={busy} onChange={e => updateServiceRecord(
+                    `/platform/service-providers/${provider.id}`,
+                    'PATCH',
+                    { provider_status: e.target.value, reason: 'Platform service provider administration' },
+                    'Provider status updated.'
+                  )}>
+                    {['ACTIVE', 'INACTIVE', 'SUSPENDED'].map(status => <option key={status}>{status}</option>)}
+                  </select>
+                ]
+              }))}
+              empty="No centrally managed service providers are registered."
+            />
+          </section>
+          <section className="role-panel">
+            <h2>Service requests, assignments and status</h2>
+            <Table
+              columns={['Request', 'Customer / project', 'Service', 'Priority', 'Provider', 'Assign provider service', 'Status']}
+              rows={serviceData.requests.map(item => ({
+                id: item.id,
+                cells: [
+                  <span key="title"><b>{item.title || item.request_code}</b></span>,
+                  `${item.organization_name || 'Organisation-wide'}${item.site_name ? ` · ${item.site_name}` : ''}`,
+                  item.service_name || '—',
+                  item.priority || '—',
+                  item.provider_name || 'Unassigned',
+                  <select className="service-assignment-select" key="assign" value="" disabled={busy || ['COMPLETED', 'CANCELLED', 'REJECTED'].includes(item.status)} onChange={e => assignServiceRequest(item, e.target.value)}>
+                    <option value="">Choose matching offer</option>
+                    {serviceData.providers.filter(provider => provider.category_id === item.service_category_id && provider.provider_service_id && provider.provider_status === 'ACTIVE' && provider.availability_status !== 'UNAVAILABLE' && provider.service_active).map(provider => (
+                      <option key={provider.provider_service_id} value={provider.provider_service_id}>{provider.organization_name} · {provider.service_name}</option>
+                    ))}
+                  </select>,
+                  <select key="status" value={item.status} disabled={busy} onChange={e => updateServiceRecord(
+                    `/platform/service-requests/${item.id}`,
+                    'PATCH',
+                    { status: e.target.value, reason: 'Platform service request administration' },
+                    'Service request status updated.'
+                  )}>
+                    {['NEW', 'APPROVED', 'ASSIGNED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED', 'REJECTED'].map(status => <option key={status}>{status}</option>)}
+                  </select>
+                ]
+              }))}
+              empty="No service requests are recorded."
+            />
+          </section>
+        </>
       )}
 
       {active === 'users' && (
         <section className="role-panel">
-          <h2>Platform directory (People)</h2>
+          <h2>People and access assignments</h2>
           <Table
-            columns={['Name', 'Email', 'Customer organization', 'Role', 'Status', 'Last sign-in', 'Account state']}
+            columns={['Name', 'Email', 'Business / projects', 'Role', 'Status', 'Last sign-in', 'Access / account']}
             rows={userRows}
             empty="No users match this search."
           />
@@ -504,25 +725,22 @@ export function AdminConsole({ token, user, onLogout }) {
 
       {active === 'health' && (
         <>
-          <div className="role-stats">
+          <div className="role-stats platform-health-stats">
             <Stat label="Connected devices" value={data?.connected_devices} icon={Radio} />
             <Stat label="Offline devices" value={data?.offline_devices} icon={AlertCircle} />
-            <Stat label="Telemetry in last minute" value={data?.telemetry_last_minute} icon={Activity} />
+            <Stat label="Telemetry / readings (last 5 min)" value={data?.telemetry_last_minute} icon={Activity} />
+            <Stat label="Latest stored reading" value={data?.latest_reading_at ? new Date(data.latest_reading_at).toLocaleString() : 'No readings'} icon={Activity} foot={[data?.latest_reading_source, data?.latest_reading_quality].filter(Boolean).join(' · ') || 'Source and quality not recorded'} />
           </div>
 
           <section className="role-panel">
             <h2>Platform service status</h2>
             <div className="role-health-list">
-              {[
-                ['Core API service', data?.api || 'operational'],
-                ['PostgreSQL database', data?.database || 'connected'],
-                ['Background jobs / workers', data?.background_jobs || 'not configured'],
-                ['Availability monitoring', data?.system_availability || 'not configured'],
-                ['Platform error monitoring', data?.platform_errors || 'not configured']
-              ].map(([service, status]) => (
-                <div className="role-health-row" key={service}>
-                  <span>{service}</span>
-                  <Status>{status}</Status>
+              <div className="role-health-row"><span>Core API service</span><Status>{data?.api || 'UNKNOWN'}</Status></div>
+              <div className="role-health-row"><span>PostgreSQL database</span><Status>{data?.database || 'UNKNOWN'}</Status></div>
+              {(data?.services || []).map(service => (
+                <div className="role-health-row" key={service.service_code}>
+                  <span>{service.service_name || service.service_code}{service.latency_ms != null ? ` · ${service.latency_ms} ms` : ''}</span>
+                  <Status>{service.status}</Status>
                 </div>
               ))}
             </div>
@@ -615,6 +833,102 @@ export function AdminConsole({ token, user, onLogout }) {
           </form>
         </div>
       )}
+      {showAddPerson && (
+        <div className="role-modal-backdrop">
+          <form className="role-modal" onSubmit={createPerson}>
+            <header>
+              <h2>Invite person</h2>
+              <button type="button" onClick={() => setShowAddPerson(false)}>×</button>
+            </header>
+            <p className="role-muted">The invitee completes their profile and password through the activation link.</p>
+            <label>Email address<input name="email" type="email" required /></label>
+            <label>Business
+              <select value={personOrganizationId} onChange={e => {
+                const organizationId = e.target.value;
+                setPersonOrganizationId(organizationId);
+                setPersonProjectId(projectRecords.find(project => project.organization_id === organizationId)?.id || '');
+              }} required>
+                <option value="">Select a business</option>
+                {customerRecords.filter(row => row.status === 'ACTIVE').map(row => (
+                  <option key={row.id} value={row.id}>{row.name}</option>
+                ))}
+              </select>
+            </label>
+            <label>Role
+              <select value={personRole} onChange={e => setPersonRole(e.target.value)}>
+                <option value="CUSTOMER_MANAGER">Customer Manager</option>
+                <option value="SITE_MANAGER">Site Manager</option>
+                <option value="WATER_DRIVER">Water Driver</option>
+              </select>
+            </label>
+            {personRole !== 'CUSTOMER_MANAGER' && (
+              <label>Project
+                <select value={personProjectId} onChange={e => setPersonProjectId(e.target.value)} required>
+                  <option value="">Select a project</option>
+                  {availablePersonProjects.map(project => (
+                    <option key={project.id} value={project.id}>{project.name}</option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <footer>
+              <button type="button" className="role-secondary" onClick={() => setShowAddPerson(false)}>Cancel</button>
+              <button className="role-primary" disabled={busy || !personOrganizationId || (personRole !== 'CUSTOMER_MANAGER' && !personProjectId)}>
+                {busy ? 'Creating…' : 'Create invitation'}
+              </button>
+            </footer>
+          </form>
+        </div>
+      )}
+      {personToAssign && (
+        <div className="role-modal-backdrop">
+          <form className="role-modal assignment-modal" onSubmit={savePersonAssignments}>
+            <header>
+              <h2>Manage access · {personToAssign.name}</h2>
+              <button type="button" onClick={() => setPersonToAssign(null)}>×</button>
+            </header>
+            <p className="role-muted">Role: {String(personRole).replaceAll('_', ' ')}. Changing access here does not change the account role.</p>
+            <label>Business
+              <select value={personOrganizationId} onChange={e => {
+                const organizationId = e.target.value;
+                setPersonOrganizationId(organizationId);
+                setAssignmentProjectIds(personToAssign.projects?.filter(project => project.organization_id === organizationId).map(project => project.id) || []);
+              }} required>
+                <option value="">Select a business</option>
+                {customerRecords.filter(row => row.status === 'ACTIVE').map(row => (
+                  <option key={row.id} value={row.id}>{row.name}</option>
+                ))}
+              </select>
+            </label>
+            {personRole === 'CUSTOMER_MANAGER' ? (
+              <p className="role-muted">Customer Managers can access all projects in their assigned business.</p>
+            ) : (
+              <fieldset className="assignment-project-options">
+                <legend>Assigned projects</legend>
+                {availablePersonProjects.map(project => (
+                  <label className="assignment-project-option" key={project.id}>
+                    <input
+                      type="checkbox"
+                      checked={assignmentProjectIds.includes(project.id)}
+                      onChange={e => setAssignmentProjectIds(current => e.target.checked
+                        ? [...current, project.id]
+                        : current.filter(id => id !== project.id))}
+                    />
+                    <span>{project.name}</span>
+                  </label>
+                ))}
+                {!availablePersonProjects.length && <p className="role-muted">No projects are available for this business.</p>}
+              </fieldset>
+            )}
+            <footer>
+              <button type="button" className="role-secondary" onClick={() => setPersonToAssign(null)}>Cancel</button>
+              <button className="role-primary" disabled={busy || !personOrganizationId || (personRole !== 'CUSTOMER_MANAGER' && !assignmentProjectIds.length)}>
+                {busy ? 'Saving…' : 'Save access'}
+              </button>
+            </footer>
+          </form>
+        </div>
+      )}
     </RoleShell>
   );
 }
@@ -623,40 +937,38 @@ export function CustomerConsole({ token, user, sites, onLogout, onOpenSite, onCr
   const nav = [
     ['overview', 'Overview', Gauge],
     ['projects', 'Projects', ClipboardList],
-    ['site_managers', 'Site Managers', Users],
-    ['water_drivers', 'Water Drivers', Droplets],
     ['monitoring', 'Monitoring', Activity],
-    ['interventions', 'Interventions', ClipboardList],
-    ['resources', 'Resources', Waves],
-    ['reports', 'Reports', FileText]
+    ['operations', 'Interventions & Resources', Waves]
   ];
 
   const [active, setActive] = useState('overview');
   const [summary, setSummary] = useState(null);
-  const [members, setMembers] = useState([]);
   const [search, setSearch] = useState('');
   const [error, setError] = useState('');
   const [inviteModal, setInviteModal] = useState(false);
+  const [inviteRole, setInviteRole] = useState('SITE_MANAGER');
   const [busy, setBusy] = useState(false);
   const [projectId, setProjectId] = useState(sites[0]?.id || '');
   const [dateRange, setDateRange] = useState('24 hours');
   const [sourceFilter, setSourceFilter] = useState('ALL');
   const [monitor, setMonitor] = useState(null);
   const [interventions, setInterventions] = useState([]);
+  const [operations, setOperations] = useState(null);
+  const [projectTeam, setProjectTeam] = useState(null);
   const [orgAlerts, setOrgAlerts] = useState([]);
   const [alertsOpen, setAlertsOpen] = useState(false);
 
   const orgId = user.organization_id;
+  const monitoringKey = `${projectId}|${dateRange}|${sourceFilter}`;
+  const currentMonitor = monitor?.requestKey === monitoringKey ? monitor : null;
 
   const load = useCallback(async () => {
     try {
-      const [s, m, a] = await Promise.all([
+      const [s, a] = await Promise.all([
         request(`/organizations/${orgId}/summary`, token),
-        request(`/organizations/${orgId}/members`, token),
         request(`/organizations/${orgId}/alerts`, token)
       ]);
       setSummary(s);
-      setMembers(m);
       setOrgAlerts(a);
     } catch (e) {
       setError(e.message);
@@ -668,7 +980,23 @@ export function CustomerConsole({ token, user, sites, onLogout, onOpenSite, onCr
   }, [load]);
 
   useEffect(() => {
-    if (!projectId || !['monitoring', 'interventions'].includes(active)) return;
+    if (!projectId && sites[0]?.id) setProjectId(sites[0].id);
+  }, [projectId, sites]);
+
+  useEffect(() => {
+    if (active !== 'projects' || !projectId) {
+      setProjectTeam(null);
+      return;
+    }
+    let stop = false;
+    request(`/sites/${projectId}/team`, token)
+      .then(data => { if (!stop) setProjectTeam(data); })
+      .catch(e => { if (!stop) setError(e.message); });
+    return () => { stop = true; };
+  }, [active, projectId, token]);
+
+  useEffect(() => {
+    if (!projectId || !['monitoring', 'operations'].includes(active)) return;
     let stop = false;
     const params = new URLSearchParams({ range: dateRange });
     if (sourceFilter !== 'ALL') params.set('source', sourceFilter);
@@ -680,30 +1008,46 @@ export function CustomerConsole({ token, user, sites, onLogout, onOpenSite, onCr
       request(`/sites/${projectId}/risk`, token).catch(() => null),
       request(`/sites/${projectId}/interventions`, token),
       request(`/sites/${projectId}/telemetry?${telemetryParams}`, token),
-      request(`/sites/${projectId}/devices`, token)
+      request(`/sites/${projectId}/devices`, token),
+      request(`/sites/${projectId}/operations`, token)
     ])
-      .then(([ov, risk, items, history, deviceRows]) => {
+      .then(([ov, risk, items, history, deviceRows, operationsData]) => {
         if (!stop) {
-          setMonitor({ ...ov, risk, history: history.items || [], devices: deviceRows });
+          setMonitor({ ...ov, risk, history: history.items || [], devices: deviceRows, requestKey: monitoringKey, loadedAt: Date.now() });
           setInterventions(items);
+          setOperations(operationsData);
         }
       })
       .catch(e => setError(e.message));
 
     return () => { stop = true; };
-  }, [active, projectId, dateRange, sourceFilter, token]);
+  }, [active, projectId, dateRange, sourceFilter, token, monitoringKey]);
+
+  const latestMetricEvent = metricCode => (
+    currentMonitor?.history?.slice().reverse().find(event => event.metrics?.[metricCode] != null) || null
+  );
+  const measurementFreshness = (event, referenceTime) => {
+    if (!event?.received_at_utc) return '';
+    const ageSeconds = Math.max(0, Math.floor((referenceTime - new Date(event.received_at_utc).getTime()) / 1000));
+    const stale = ageSeconds > (event.source_type === 'SIMULATION' ? 600 : 60);
+    const ageMinutes = Math.floor(ageSeconds / 60);
+    const ageLabel = ageMinutes < 60 ? `${ageMinutes} min old` : `${Math.floor(ageMinutes / 60)}h ${ageMinutes % 60}m old`;
+    return `${stale ? 'STALE · ' : ''}${ageLabel}`;
+  };
+  const pm25Event = latestMetricEvent('pm25_ug_m3');
+  const pm10Event = latestMetricEvent('pm10_ug_m3');
+  const operationResourceTotal = (operations?.resources || []).reduce(
+    (total, resource) => total + Number(resource.quantity_litres || 0),
+    0
+  );
+  const operationInterventions = operations?.interventions || interventions;
+  const filteredInterventions = operationInterventions.filter(item =>
+    JSON.stringify(item).toLowerCase().includes(search.toLowerCase())
+  );
 
   const filteredSites = useMemo(() => (
     sites.filter(s => JSON.stringify(s).toLowerCase().includes(search.toLowerCase()))
   ), [sites, search]);
-
-  const drivers = useMemo(() => members.filter(x => x.role === 'WATER_DRIVER'), [members]);
-  const managers = useMemo(() => members.filter(x => x.role === 'SITE_MANAGER'), [members]);
-
-  const people = useMemo(() => {
-    const list = active === 'site_managers' ? managers : drivers;
-    return list.filter(x => JSON.stringify(x).toLowerCase().includes(search.toLowerCase()));
-  }, [active, managers, drivers, search]);
 
   async function sendInvite(e) {
     e.preventDefault();
@@ -714,8 +1058,8 @@ export function CustomerConsole({ token, user, sites, onLogout, onOpenSite, onCr
         method: 'POST',
         body: JSON.stringify({
           email: f.get('email'),
-          role: active === 'water_drivers' ? 'WATER_DRIVER' : 'SITE_MANAGER',
-          site_id: f.get('site_id')
+          role: inviteRole,
+          site_id: projectId || f.get('site_id')
         })
       });
       setError(
@@ -763,18 +1107,7 @@ export function CustomerConsole({ token, user, sites, onLogout, onOpenSite, onCr
       </button>
     ]
   }));
-
-  const peopleRows = people.map(m => ({
-    id: m.user_id,
-    cells: [
-      <b key="name">{m.full_name}</b>,
-      m.email,
-      m.phone || '—',
-      m.site_ids?.length || 0,
-      <Status key="status">{m.status}</Status>,
-      m.availability ? <Status key="avail">{m.availability}</Status> : '—'
-    ]
-  }));
+  const selectedProject = sites.find(s => s.id === projectId);
 
   return (
     <RoleShell
@@ -799,7 +1132,7 @@ export function CustomerConsole({ token, user, sites, onLogout, onOpenSite, onCr
       }}
     >
       <div className="role-actions">
-        {['projects', 'site_managers', 'water_drivers', 'interventions'].includes(active) && (
+        {['projects', 'operations'].includes(active) && (
           <label className="role-search">
             <Search size={16} />
             <input
@@ -853,11 +1186,6 @@ export function CustomerConsole({ token, user, sites, onLogout, onOpenSite, onCr
           </button>
         )}
 
-        {['site_managers', 'water_drivers'].includes(active) && (
-          <button className="role-primary" onClick={() => setInviteModal(true)}>
-            <Plus size={16} /> Invite {active === 'site_managers' ? 'Site Manager' : 'Water Driver'}
-          </button>
-        )}
       </div>
 
       {error && <div className="role-message"><AlertCircle size={16} />{error}</div>}
@@ -917,7 +1245,7 @@ export function CustomerConsole({ token, user, sites, onLogout, onOpenSite, onCr
             <Stat label="Site Managers" value={summary?.site_managers} icon={Users} />
             <Stat label="Water Drivers" value={summary?.water_drivers} icon={Droplets} />
             <Stat label="Active drivers" value={summary?.active_drivers} icon={CheckCircle2} />
-            <Stat label="Water usage today" value="No data" icon={Waves} foot={summary?.water_usage_source} />
+            <Stat label="Water usage today" value={summary?.water_usage_today != null ? `${Number(summary.water_usage_today).toLocaleString()} L` : '—'} icon={Waves} foot={summary?.water_usage_source} />
             <Stat label="Active interventions" value={summary?.active_interventions} icon={Activity} />
           </div>
 
@@ -933,51 +1261,140 @@ export function CustomerConsole({ token, user, sites, onLogout, onOpenSite, onCr
       )}
 
       {active === 'projects' && (
-        <section className="role-panel">
-          <h2>Project directory & site onboarding</h2>
-          <Table
-            columns={['Project Name', 'Project ID', 'Site Location', 'Lifecycle Status', 'Operational View']}
-            rows={projectRows}
-            empty="No projects match this search."
-          />
-        </section>
-      )}
-
-      {['site_managers', 'water_drivers'].includes(active) && (
-        <section className="role-panel">
-          <h2>{active === 'site_managers' ? 'Site Managers' : 'Water Drivers'}</h2>
-          <Table
-            columns={['Name', 'Email', 'Mobile', 'Assigned sites count', 'Account status', 'Availability']}
-            rows={peopleRows}
-            empty={`No ${active.replaceAll('_', ' ')} found.`}
-          />
-        </section>
+        <>
+          <section className="role-panel">
+            <h2>Organization projects</h2>
+            <label className="filter-controls-bar">
+              <span>Project details</span>
+              <select className="role-select" value={projectId} onChange={e => setProjectId(e.target.value)}>
+                {sites.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+                {!sites.length && <option value="">No projects</option>}
+              </select>
+            </label>
+            <Table
+              columns={['Project Name', 'Project ID', 'Site Location', 'Lifecycle Status', 'Operational View']}
+              rows={projectRows}
+              empty="No projects match this search."
+            />
+          </section>
+          {selectedProject && (
+            <>
+              <section className="role-panel">
+                <div className="role-panel-heading">
+                  <div><h2>{selectedProject.name} · Assigned team</h2><p>{selectedProject.address || 'Project location not configured'}</p></div>
+                  <div className="table-actions">
+                    <button className="role-primary" onClick={() => { setInviteRole('SITE_MANAGER'); setInviteModal(true); }}>
+                      <Plus size={15} /> Invite site manager
+                    </button>
+                    <button className="role-secondary" onClick={() => { setInviteRole('WATER_DRIVER'); setInviteModal(true); }}>
+                      <Plus size={15} /> Invite water driver
+                    </button>
+                  </div>
+                </div>
+                <div className="sub-section-block">
+                  <h3>Site managers and zone assignments</h3>
+                  <Table
+                    columns={['Name', 'Email', 'Responsibility', 'Assigned zones']}
+                    rows={(projectTeam?.managers || []).map(manager => ({
+                      id: manager.user_id,
+                      cells: [
+                        <b key="name">{manager.full_name}</b>,
+                        manager.email,
+                        manager.responsibility || '—',
+                        manager.zones?.length ? manager.zones.map(zone => `${zone.zone_code} · ${zone.zone_name}`).join(', ') : 'No zone assignment recorded'
+                      ]
+                    }))}
+                    empty="No site managers are assigned to this project."
+                  />
+                </div>
+                <div className="sub-section-block">
+                  <h3>Water drivers assigned to this project</h3>
+                  <Table
+                    columns={['Driver', 'Email', 'Vehicle / tanker', 'Capacity', 'Availability']}
+                    rows={(projectTeam?.drivers || []).map(driver => ({
+                      id: driver.user_id,
+                      cells: [
+                        <b key="name">{driver.full_name}</b>,
+                        driver.email,
+                        driver.vehicle_number || '—',
+                        driver.tanker_capacity_litres != null ? `${Number(driver.tanker_capacity_litres).toLocaleString()} L` : '—',
+                        <Status key="availability">{driver.availability}</Status>
+                      ]
+                    }))}
+                    empty="No water drivers are assigned to this project."
+                  />
+                </div>
+                <div className="sub-section-block">
+                  <h3>Project reports</h3>
+                  <Table
+                    columns={['Report type', 'Period', 'Generated', 'Status']}
+                    rows={(projectTeam?.reports || []).map(report => ({
+                      id: report.id,
+                      cells: [
+                        report.report_type,
+                        `${report.period_start || '—'} – ${report.period_end || '—'}`,
+                        report.created_at ? new Date(report.created_at).toLocaleString() : '—',
+                        <Status key="status">{report.status || 'GENERATED'}</Status>
+                      ]
+                    }))}
+                    empty="No reports have been generated for this project."
+                  />
+                </div>
+              </section>
+            </>
+          )}
+        </>
       )}
 
       {active === 'monitoring' && (
         <section className="role-panel">
           <h2>Sensor monitoring & integrated predictions</h2>
           <div className="role-stats">
-            <Stat label="PM2.5" value={monitor?.kpis?.pm25 ?? 'No data'} icon={Activity} />
-            <Stat label="PM10" value={monitor?.kpis?.pm10 ?? 'No data'} icon={Activity} />
-            <Stat label="Site Risk Score" value={monitor?.kpis?.risk_level || 'UNKNOWN'} icon={AlertCircle} />
-            <Stat label="Telemetry Provenance" value={monitor?.source || 'NO DATA'} icon={Radio} />
+            <Stat
+              label="PM2.5 · latest stored"
+              value={pm25Event ? `${Number(pm25Event.metrics.pm25_ug_m3).toLocaleString()} µg/m³` : 'No PM2.5 reading'}
+              icon={Activity}
+              foot={pm25Event ? `${pm25Event.source_type} · ${pm25Event.quality} · ${measurementFreshness(pm25Event, currentMonitor.loadedAt)} · ${pm25Event.zone_id || 'Project-wide'} · ${new Date(pm25Event.received_at_utc).toLocaleString()}` : 'No PM2.5 records for this project and filter'}
+            />
+            <Stat
+              label="PM10 · latest stored"
+              value={pm10Event ? `${Number(pm10Event.metrics.pm10_ug_m3).toLocaleString()} µg/m³` : 'No PM10 reading'}
+              icon={Activity}
+              foot={pm10Event ? `${pm10Event.source_type} · ${pm10Event.quality} · ${measurementFreshness(pm10Event, currentMonitor.loadedAt)} · ${pm10Event.zone_id || 'Project-wide'} · ${new Date(pm10Event.received_at_utc).toLocaleString()}` : 'No PM10 records for this project and filter'}
+            />
+            <Stat label="Current site risk" value={currentMonitor?.risk?.level || currentMonitor?.kpis?.risk_level || 'UNKNOWN'} icon={AlertCircle} foot={currentMonitor?.risk?.zones?.some(zone => zone.data_quality === 'STALE') ? 'Latest underlying readings are stale; see saved assessments below' : 'Rule-based assessment from stored readings'} />
+            <Stat label="Telemetry provenance" value={currentMonitor?.source || 'NO DATA'} icon={Radio} foot={currentMonitor?.last_updated_at ? `Latest stored event · ${new Date(currentMonitor.last_updated_at).toLocaleString()}` : 'No telemetry timestamp is available'} />
           </div>
 
           <div className="sub-section-block">
             <h3>Explainable Risk & Prediction Analysis</h3>
             <p className="role-muted">Predictions are decision support based on terrain, wind heading, and activity. Plumes are not measured concentrations.</p>
             <div className="risk-zone-grid">
-              {(monitor?.risk?.zones || []).map(z => (
+              {(currentMonitor?.risk?.zones || []).map(z => (
                 <div className="risk-zone-card" key={z.zone_id}>
                   <b>{z.zone_name}</b>
                   <div className="risk-level-tag">
                     <Status>{z.level}</Status>
-                    <small>{z.data_quality} · rule-based forecast</small>
+                    <small>Current rule status · {z.data_quality}{z.age_seconds != null ? ` · ${Math.floor(z.age_seconds / 60)} min since reading` : ''}</small>
                   </div>
+                  {z.stored_assessment && (
+                    <div className="risk-stored-assessment">
+                      <span>Last saved assessment</span>
+                      <b>{z.stored_assessment.level} · score {Number(z.stored_assessment.score).toLocaleString()}</b>
+                      <small>{z.stored_assessment.source_type} · {z.stored_assessment.assessed_at ? new Date(z.stored_assessment.assessed_at).toLocaleString() : 'time not recorded'}</small>
+                      {z.stored_assessment.explanation && <small>{z.stored_assessment.explanation}</small>}
+                    </div>
+                  )}
+                  {z.predictions?.length > 0 && (
+                    <div className="risk-stored-assessment">
+                      <span>Saved prediction · not a measurement</span>
+                      <b>{z.predictions[0].metric_code}: {z.predictions[0].predicted_value} {z.predictions[0].unit || ''}</b>
+                      <small>{z.predictions[0].horizon_minutes} min horizon · {z.predictions[0].predicted_risk || 'risk not classified'} · {z.predictions[0].source_type || 'source not recorded'} · {z.predictions[0].generated_at ? new Date(z.predictions[0].generated_at).toLocaleString() : 'time not recorded'} · {z.predictions.length} stored</small>
+                    </div>
+                  )}
                 </div>
               ))}
-              {!(monitor?.risk?.zones || []).length && (
+              {!(currentMonitor?.risk?.zones || []).length && (
                 <p className="role-muted">Select a project with active telemetry to view zone risk predictions.</p>
               )}
             </div>
@@ -987,7 +1404,7 @@ export function CustomerConsole({ token, user, sites, onLogout, onOpenSite, onCr
             <h3>Recent readings</h3>
             <Table
               columns={['Time', 'Device', 'Zone', 'Measurements', 'Source', 'Quality']}
-              rows={(monitor?.history || []).slice(-20).reverse().map((event, index) => {
+              rows={(currentMonitor?.history || []).slice(-20).reverse().map((event, index) => {
                 const values = Object.entries({ ...(event.metrics || {}), ...(event.states || {}) })
                   .map(([key, value]) => `${key.replaceAll('_', ' ')}: ${String(value)}`)
                   .join(' · ');
@@ -1011,7 +1428,7 @@ export function CustomerConsole({ token, user, sites, onLogout, onOpenSite, onCr
             <h3>Devices</h3>
             <Table
               columns={['Device', 'ID', 'Source', 'Zone', 'Status', 'Last seen']}
-              rows={(monitor?.devices || []).map(device => ({
+              rows={(currentMonitor?.devices || []).map(device => ({
                 id: device.id,
                 cells: [
                   device.name,
@@ -1028,102 +1445,134 @@ export function CustomerConsole({ token, user, sites, onLogout, onOpenSite, onCr
         </section>
       )}
 
-      {active === 'interventions' && (
-        <section className="role-panel">
-          <h2>Intervention recommendations & approval workflows</h2>
-          <div className="intervention-list">
-            {interventions.filter(i => JSON.stringify(i).toLowerCase().includes(search.toLowerCase())).map(i => (
-              <article className="intervention-card" key={i.id}>
+      {active === 'operations' && (
+        <div className="operations-workspace">
+          <div className="role-stats operations-summary">
+            <Stat label="Interventions" value={operationInterventions.length} icon={Activity} foot="Recommendations and recorded actions" />
+            <Stat label="Tanker tasks" value={operations?.tasks?.length ?? '—'} icon={Droplets} foot="Requested and delivered quantities" />
+            <Stat label="Recorded water usage" value={operations ? `${operationResourceTotal.toLocaleString()} L` : '—'} icon={Waves} foot={`${operations?.resources?.length || 0} resource events`} />
+            <Stat label="Equipment" value={operations?.equipment?.length ?? '—'} icon={Settings2} foot="Registered to this project" />
+          </div>
+
+          <div className="operations-grid">
+            <section className="role-panel operations-panel">
+              <header className="operations-panel-heading">
                 <div>
-                  <b>{i.intervention_type}</b>
-                  <p>{i.rationale || 'Intervention requested'}</p>
-                  <small>Status: <Status>{i.status}</Status> · Source: {i.source_type || 'SYSTEM'}</small>
+                  <h2>Interventions & recommendations</h2>
+                  <p>Review proposed and completed site actions alongside their water targets and outcomes.</p>
                 </div>
-                <div className="intervention-actions">
-                  {(i.status === 'DRAFT' || i.status === 'PENDING_APPROVAL') && (
-                    <button className="role-primary" onClick={() => approveIntervention(i)}>
-                      Approve intervention
-                    </button>
-                  )}
+                <span className="operations-count">{filteredInterventions.length} records</span>
+              </header>
+              <div className="intervention-list">
+                {filteredInterventions.map(item => (
+                  <article className="intervention-card" key={item.id}>
+                    <div className="intervention-card-main">
+                      <div className="intervention-card-title">
+                        <b>{item.title || item.intervention_type}</b>
+                        <Status>{item.status}</Status>
+                      </div>
+                      <p>{item.reason || item.rationale || 'No recommendation notes recorded.'}</p>
+                      <div className="intervention-card-meta">
+                        <span>Zone: {item.zone_name || (item.zone_id ? 'Assigned zone' : 'Project-wide')}</span>
+                        <span>Control: {item.control_mode || 'Not recorded'}</span>
+                        <span>Target: {item.water_target_litres != null ? `${Number(item.water_target_litres).toLocaleString()} L` : '—'}</span>
+                        <span>Used: {item.water_used_litres != null ? `${Number(item.water_used_litres).toLocaleString()} L` : '—'}</span>
+                        <span>{item.created_at ? new Date(item.created_at).toLocaleString() : 'Time not recorded'}</span>
+                      </div>
+                    </div>
+                    {(item.status === 'DRAFT' || item.status === 'PENDING_APPROVAL') && (
+                      <button className="role-primary" onClick={() => approveIntervention(item)}>Approve intervention</button>
+                    )}
+                  </article>
+                ))}
+                {!filteredInterventions.length && <p className="role-muted">{operationInterventions.length ? 'No interventions match this filter.' : 'No intervention records for this project.'}</p>}
+              </div>
+            </section>
+
+            <section className="role-panel operations-panel">
+              <header className="operations-panel-heading">
+                <div>
+                  <h2>Water tasks</h2>
+                  <p>Compare the requested volume with driver-reported and sensor-verified delivery.</p>
                 </div>
-              </article>
-            ))}
-            {!interventions.length && (
-              <p className="role-muted">No interventions created for this project.</p>
-            )}
+                <span className="operations-count">{operations?.tasks?.length || 0} tasks</span>
+              </header>
+              <Table
+                columns={['Task / destination', 'Requested', 'Driver reported', 'Sensor verified', 'Status']}
+                rows={(operations?.tasks || []).map(task => ({
+                  id: task.id,
+                  cells: [
+                    <span key="task"><b>{task.title}</b><small>{task.site_name} · {task.zone_name || 'Project-wide'} · {task.completed_at ? `Completed ${new Date(task.completed_at).toLocaleString()}` : 'Completion not recorded'}</small></span>,
+                    task.requested_litres != null ? `${Number(task.requested_litres).toLocaleString()} L` : '—',
+                    task.driver_reported_litres != null ? `${Number(task.driver_reported_litres).toLocaleString()} L` : '—',
+                    task.sensor_verified_litres != null ? `${Number(task.sensor_verified_litres).toLocaleString()} L` : '—',
+                    <Status key="status">{task.status}</Status>
+                  ]
+                }))}
+                empty="No tanker tasks recorded for this project."
+              />
+            </section>
+
+            <section className="role-panel operations-panel">
+              <header className="operations-panel-heading">
+                <div>
+                  <h2>Water usage & provenance</h2>
+                  <p>Recorded resource events remain identified by their source and verification method.</p>
+                </div>
+                <span className="operations-count">{operations?.resources?.length || 0} events</span>
+              </header>
+              <Table
+                columns={['Recorded', 'Zone', 'Quantity', 'Event / verification', 'Related task']}
+                rows={(operations?.resources || []).map(resource => ({
+                  id: resource.id,
+                  cells: [
+                    resource.occurred_at ? new Date(resource.occurred_at).toLocaleString() : '—',
+                    resource.zone_name || (resource.zone_id ? 'Assigned zone' : 'Project-wide'),
+                    resource.quantity_litres != null ? `${Number(resource.quantity_litres).toLocaleString()} L` : '—',
+                    `${resource.event_type || 'Usage'} · ${resource.verification_source || 'Unspecified'}`,
+                    resource.task_code || '—'
+                  ]
+                }))}
+                empty="No water resource events have been recorded."
+              />
+            </section>
+
+            <section className="role-panel operations-panel">
+              <header className="operations-panel-heading">
+                <div>
+                  <h2>Equipment</h2>
+                  <p>Project equipment inventory, status and provenance.</p>
+                </div>
+                <span className="operations-count">{operations?.equipment?.length || 0} items</span>
+              </header>
+              <Table
+                columns={['Equipment', 'Type', 'Zone', 'Status', 'Data source']}
+                rows={(operations?.equipment || []).map(item => ({
+                  id: item.id,
+                  cells: [
+                    <b key="name">{item.name}</b>,
+                    item.equipment_type || '—',
+                    item.zone_name || (item.zone_id ? 'Assigned zone' : 'Project-wide'),
+                    <Status key="status">{item.status}</Status>,
+                    item.source_type || '—'
+                  ]
+                }))}
+                empty="No equipment records are available for this project."
+              />
+            </section>
           </div>
-        </section>
-      )}
-
-      {active === 'resources' && (
-        <section className="role-panel">
-          <h2>Resources & equipment coordination</h2>
-          <div className="role-stats">
-            <Stat label="Water tank level" value="No data" icon={Droplets} foot="Awaiting level transmitter" />
-            <Stat label="Flow rate" value="No data" icon={Waves} foot="Awaiting a fresh flow reading" />
-            <Stat label="Assigned Water Drivers" value={drivers.length} icon={Users} />
-          </div>
-
-          <h3>Water Drivers availability</h3>
-          <Table
-            columns={['Driver', 'Email', 'Assigned sites', 'Availability']}
-            rows={drivers.map(d => ({
-              id: d.user_id,
-              cells: [
-                <b key="name">{d.full_name}</b>,
-                d.email,
-                d.site_ids?.length || 0,
-                <Status key="avail">{d.availability || 'INACTIVE'}</Status>
-              ]
-            }))}
-            empty="No drivers assigned to this organization."
-          />
-          {projectId && (
-            <div style={{ marginTop: 16 }}>
-              <button
-                className="role-link"
-                onClick={() => onOpenSite(sites.find(s => s.id === projectId), 'resources')}
-              >
-                Open detailed site resources <ArrowRight size={14} />
-              </button>
-            </div>
-          )}
-        </section>
-      )}
-
-      {active === 'reports' && (
-        <section className="role-panel">
-          <h2>Reports & operational documentation</h2>
-          <Table
-            columns={['Project name', 'Status', 'Export CSV']}
-            rows={sites.filter(s => !projectId || s.id === projectId).map(s => ({
-              id: s.id,
-              cells: [
-                <b key="name">{s.name}</b>,
-                <Status key="status">{s.status}</Status>,
-                <button
-                  key="open"
-                  className="role-link"
-                  onClick={() => onOpenSite(s, 'reports')}
-                >
-                  Download CSV report <ArrowRight size={14} />
-                </button>
-              ]
-            }))}
-            empty="No project reports available."
-          />
-        </section>
+        </div>
       )}
 
       {inviteModal && (
         <div className="role-modal-backdrop">
           <form className="role-modal" onSubmit={sendInvite}>
             <header>
-              <h2>Invite {active === 'site_managers' ? 'Site Manager' : 'Water Driver'}</h2>
+              <h2>Invite {inviteRole === 'SITE_MANAGER' ? 'Site Manager' : 'Water Driver'}</h2>
               <button type="button" onClick={() => setInviteModal(false)}>×</button>
             </header>
             <label>Teammate work email<input name="email" type="email" required placeholder="name@company.com" /></label>
-            <label>Assign to site<select name="site_id" required>
+            <label>Assign to project<select name="site_id" required value={projectId} disabled>
               {sites.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
             </select></label>
             <footer>
@@ -1279,6 +1728,12 @@ export function DriverApp({ token, user, onLogout }) {
                 {current.requested_litres && (
                   <div className="driver-spec-row">Required volume: <b>{current.requested_litres} L</b></div>
                 )}
+                {current.driver_reported_litres != null && (
+                  <div className="driver-spec-row">Driver reported: <b>{Number(current.driver_reported_litres).toLocaleString()} L</b></div>
+                )}
+                {current.sensor_verified_litres != null && (
+                  <div className="driver-spec-row">Sensor verified: <b>{Number(current.sensor_verified_litres).toLocaleString()} L</b></div>
+                )}
 
                 <div className="driver-action-grid">
                   {current.status === 'ACCEPTED' && (
@@ -1346,7 +1801,7 @@ export function DriverApp({ token, user, onLogout }) {
                 <article className="driver-history-item" key={t.id}>
                   <div>
                     <b>{t.site_name}</b>
-                    <small>{t.title} · {t.zone_name || 'Site'}</small>
+                    <small>{t.title} · {t.zone_name || 'Site'} · Requested {t.requested_litres != null ? `${Number(t.requested_litres).toLocaleString()} L` : '—'} · Driver reported {t.driver_reported_litres != null ? `${Number(t.driver_reported_litres).toLocaleString()} L` : '—'} · Sensor verified {t.sensor_verified_litres != null ? `${Number(t.sensor_verified_litres).toLocaleString()} L` : '—'} · Completed {t.completed_at ? new Date(t.completed_at).toLocaleString() : '—'}</small>
                     <time>{new Date(t.created_at).toLocaleString()}</time>
                   </div>
                   <Status>{t.status}</Status>

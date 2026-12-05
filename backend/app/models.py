@@ -1,8 +1,12 @@
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from sqlalchemy import Uuid
+from sqlalchemy import (
+    JSON, Column, Date, DateTime, Float, Integer, String, Text, Uuid,
+    UniqueConstraint,
+)
 from sqlalchemy.schema import ColumnDefault
+from sqlalchemy import Table
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import relationship, synonym
 
@@ -33,6 +37,19 @@ def table(name):
         return Base.metadata.tables[key]
     except KeyError as exc:
         raise RuntimeError(f"Required table {DB_SCHEMA}.{name} does not exist") from exc
+
+
+def managed_table(name, *columns, **kwargs):
+    key = f"{DB_SCHEMA}.{name}" if engine.dialect.name == "postgresql" else name
+    if key in Base.metadata.tables:
+        return Base.metadata.tables[key]
+    return Table(
+        name,
+        Base.metadata,
+        *columns,
+        schema=DB_SCHEMA if engine.dialect.name == "postgresql" else None,
+        **kwargs,
+    )
 
 
 class Organization(Base):
@@ -424,3 +441,130 @@ class WaterTaskEvent(Base):
 
 
 PlatformAuditLog = AuditLog
+
+
+class CaptureSession(Base):
+    __table__ = managed_table(
+        "capture_sessions",
+        Column("id", String(36), primary_key=True, default=uid),
+        Column("site_id", String(36), nullable=False, index=True),
+        Column("zone_id", String(36), nullable=False, index=True),
+        Column("capture_date", Date, nullable=False),
+        Column("uploaded_by", String(36), nullable=False),
+        Column("status", String(24), nullable=False, default="UPLOADED"),
+        Column("created_at", DateTime(timezone=True), nullable=False, default=now),
+    )
+
+
+class CaptureMedia(Base):
+    __table__ = managed_table(
+        "capture_media",
+        Column("id", String(36), primary_key=True, default=uid),
+        Column("session_id", String(36), nullable=False, index=True),
+        Column("media_type", String(24), nullable=False),
+        Column("original_filename", String(255), nullable=False),
+        Column("mime_type", String(120), nullable=False),
+        Column("size_bytes", Integer, nullable=False),
+        Column("storage_key", Text, nullable=False),
+        Column("created_at", DateTime(timezone=True), nullable=False, default=now),
+    )
+
+
+class ReconstructionJob(Base):
+    __table__ = managed_table(
+        "reconstruction_jobs",
+        Column("id", String(36), primary_key=True, default=uid),
+        Column("site_id", String(36), nullable=False, index=True),
+        Column("zone_id", String(36), nullable=False, index=True),
+        Column("capture_session_id", String(36), nullable=False, index=True),
+        Column("status", String(32), nullable=False, default="WAITING_FOR_PROCESSOR"),
+        Column("stage", String(80), nullable=False, default="waiting_for_processor"),
+        Column("error_message", Text),
+        Column("created_by", String(36), nullable=False),
+        Column("created_at", DateTime(timezone=True), nullable=False, default=now),
+        Column("updated_at", DateTime(timezone=True), nullable=False, default=now, onupdate=now),
+    )
+
+
+class ReconstructionVersion(Base):
+    __table__ = managed_table(
+        "reconstruction_versions",
+        Column("id", String(36), primary_key=True, default=uid),
+        Column("site_id", String(36), nullable=False, index=True),
+        Column("zone_id", String(36), nullable=False, index=True),
+        Column("job_id", String(36), nullable=False, index=True),
+        Column("version", Integer, nullable=False),
+        Column("capture_date", Date, nullable=False),
+        Column("model_storage_key", Text, nullable=False),
+        Column("model_format", String(16), nullable=False),
+        Column("spatial_alignment", JSON, nullable=False),
+        Column("quality_score", Float),
+        Column("quality_report", JSON),
+        Column("status", String(24), nullable=False, default="REVIEW"),
+        Column("created_by", String(36), nullable=False),
+        Column("created_at", DateTime(timezone=True), nullable=False, default=now),
+        Column("published_at", DateTime(timezone=True)),
+        UniqueConstraint("zone_id", "version", name="uq_reconstruction_zone_version"),
+    )
+
+
+class ZoneBoundary(Base):
+    __table__ = managed_table(
+        "zone_spatial_boundaries",
+        Column("id", String(36), primary_key=True, default=uid),
+        Column("site_id", String(36), nullable=False, index=True),
+        Column("zone_id", String(36), nullable=False, unique=True, index=True),
+        Column("coordinate_system", String(32), nullable=False),
+        Column("reference_id", String(180), nullable=False),
+        Column("vertices", JSON, nullable=False),
+        Column("updated_by", String(36), nullable=False),
+        Column("updated_at", DateTime(timezone=True), nullable=False, default=now, onupdate=now),
+    )
+
+
+class SensorReading(Base):
+    __table__ = managed_table(
+        "sensor_readings",
+        Column("id", Integer, primary_key=True),
+        Column("site_id", String(36), nullable=False, index=True),
+        Column("zone_id", String(36), index=True),
+        Column("device_id", String(36), index=True),
+        Column("metric_code", String(80), nullable=False),
+        Column("value", Float),
+        Column("value_text", Text),
+        Column("unit", String(40)),
+        Column("source_type", String(24), nullable=False),
+        Column("quality", String(24)),
+        Column("observed_at", DateTime(timezone=True), nullable=False, index=True),
+        Column("received_at", DateTime(timezone=True)),
+        Column("raw_payload", JSON),
+    )
+
+
+class SiteMedia(Base):
+    __table__ = managed_table(
+        "site_media",
+        Column("id", String(36), primary_key=True, default=uid),
+        Column("site_id", String(36), nullable=False, index=True),
+        Column("zone_id", String(36), index=True),
+        Column("media_type", String(32), nullable=False),
+        Column("category", String(80)),
+        Column("title", String(180)),
+        Column("description", Text),
+        Column("file_name", String(255), nullable=False),
+        Column("mime_type", String(120), nullable=False),
+        Column("file_size_bytes", Integer),
+        Column("storage_provider", String(40)),
+        Column("storage_bucket", String(180)),
+        Column("storage_key", Text),
+        Column("file_sha256", String(64)),
+        Column("captured_at", DateTime(timezone=True)),
+        Column("uploaded_by", String(36)),
+        Column("upload_source", String(40)),
+        Column("latitude", Float),
+        Column("longitude", Float),
+        Column("camera_metadata", JSON),
+        Column("tags", JSON),
+        Column("is_visible", String(5)),
+        Column("created_at", DateTime(timezone=True), default=now),
+    )

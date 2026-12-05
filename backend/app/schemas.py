@@ -113,6 +113,16 @@ class CustomerCreate(BaseModel):
     status: Literal["ACTIVE", "INACTIVE", "SUSPENDED"] = "ACTIVE"
     reason: str = Field(min_length=3, max_length=500)
 
+class PlatformInvitationCreate(BaseModel):
+    organization_id: str = Field(min_length=1)
+    email: EmailStr
+    role: Literal["CUSTOMER_MANAGER", "SITE_MANAGER", "WATER_DRIVER"]
+    site_id: str | None = None
+
+class PlatformUserAssignmentUpdate(BaseModel):
+    organization_id: str = Field(min_length=1)
+    site_ids: list[str] = Field(default_factory=list, max_length=100)
+
 class WaterTaskCreate(BaseModel):
     zone_id: str | None = None
     task_code: str | None = None

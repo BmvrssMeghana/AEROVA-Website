@@ -1,19 +1,20 @@
-import csv, hashlib, io, os, secrets, uuid
+import csv, hashlib, io, json, math, os, secrets, uuid
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, FileResponse
-from sqlalchemy import desc, func, or_, select, update
+from sqlalchemy import desc, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from .db import Base, engine, get_db
-from .models import (Alert, AlertNote, AuditLog, DemoRequest, Device, DriverProfile, DriverSiteAssignment, Intervention, InterventionEvent, Invitation, Membership, Notification,
-                     PlatformAuditLog, WaterTask, WaterTaskEvent, WaterTaskOffer,
+from .db import Base, DB_SCHEMA, engine, get_db
+from .models import (Alert, AlertNote, AuditLog, DemoRequest, Device, DriverProfile, DriverSiteAssignment, Intervention, InterventionEvent, Invitation, Membership, Notification, SensorReading, SiteMedia,
+                     PlatformAuditLog, CaptureMedia, CaptureSession, ReconstructionJob, ReconstructionVersion, ZoneBoundary, WaterTask, WaterTaskEvent, WaterTaskOffer,
                      Organization, Report, ResourceMeasurement, RiskAssessment, Site, SiteAsset,
                      SiteMapConfig, SiteMembership, TelemetryEvent, User, Zone, ZoneThreshold, now)
-from .schemas import AlertAction, CustomerCreate, DemoRequestCreate, DeviceProvision, InterventionCreate, InvitationAccept, InvitationActivation, InvitationCreate, Login, Signup, SiteAssignments, SiteCreate, Telemetry, WaterTaskCreate, WaterTaskOfferCreate, WaterTaskTransition, ZoneCreate
+from .schemas import AlertAction, CustomerCreate, DemoRequestCreate, DeviceProvision, InterventionCreate, InvitationAccept, InvitationActivation, InvitationCreate, Login, PlatformInvitationCreate, PlatformUserAssignmentUpdate, Signup, SiteAssignments, SiteCreate, Telemetry, WaterTaskCreate, WaterTaskOfferCreate, WaterTaskTransition, ZoneCreate
 from .security import current_user, create_access_token, hash_password, membership_for, platform_admin, require_platform_admin, require_role, site_for_user, verify_password
 
 app = FastAPI(title="AEROVA API", version="1.0.0", openapi_url="/api/v1/openapi.json", docs_url="/api/v1/docs")
@@ -23,9 +24,21 @@ local_origin_regex = os.getenv("CORS_ORIGIN_REGEX", default_local_origin_regex) 
 app.add_middleware(CORSMiddleware, allow_origins=allowed_origins, allow_origin_regex=local_origin_regex, allow_credentials=True, allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"], allow_headers=["Authorization", "Content-Type", "X-Device-Credential", "X-Request-ID"])
 API = "/api/v1"
 UPLOAD_ROOT = Path(os.getenv("AEROVA_UPLOAD_DIR", "./private_uploads")).resolve()
+DB_TABLE_PREFIX = f"{DB_SCHEMA}." if engine.dialect.name == "postgresql" else ""
 ROLES_ADMIN = {"CUSTOMER_MANAGER"}
 ROLES_MANAGE = {"CUSTOMER_MANAGER"}
 ROLES_OPERATOR = {"CUSTOMER_MANAGER", "SITE_MANAGER"}
+
+@app.on_event("startup")
+def ensure_capture_tables():
+    Base.metadata.create_all(
+        bind=engine,
+        tables=[
+            CaptureSession.__table__, CaptureMedia.__table__,
+            ReconstructionJob.__table__, ReconstructionVersion.__table__,
+            ZoneBoundary.__table__,
+        ],
+    )
 
 @app.get(f"{API}/health")
 def health(db: Session = Depends(get_db)):
@@ -399,6 +412,168 @@ async def upload_asset(site_id: str, file: UploadFile = File(...), asset_type: s
     db.add(asset); db.commit(); db.refresh(asset)
     return {"id": asset.id, "filename": filename, "mime_type": mime, "size_bytes": len(data), "asset_type": asset.asset_type, "created_at": asset.created_at.isoformat(), "preview_url": f"{API}/assets/{asset.id}"}
 
+@app.post(f"{API}/sites/{{site_id}}/media", status_code=201)
+async def upload_site_media(
+    site_id: str,
+    file: UploadFile = File(...),
+    zone_id: str | None = Form(default=None),
+    media_type: str = Form(default="PHOTO"),
+    captured_at: datetime | None = Form(default=None),
+    title: str | None = Form(default=None),
+    description: str | None = Form(default=None),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    site = site_for_user(db, user, site_id)
+    require_role(membership_for(db, user, site.organization_id), ROLES_OPERATOR)
+    zone = db.query(Zone).filter_by(id=zone_id, site_id=site.id).first() if zone_id else None
+    if zone_id and not zone:
+        raise HTTPException(422, "Zone does not belong to this site")
+
+    media_type = media_type.upper()
+    extensions = {
+        "PHOTO": {".jpg", ".jpeg", ".png"},
+        "DRONE_IMAGE": {".jpg", ".jpeg", ".png", ".tif", ".tiff"},
+        "PANORAMA": {".jpg", ".jpeg", ".png"},
+        "VIDEO": {".mp4", ".mov", ".webm"},
+        "SITE_PLAN": {".pdf", ".png", ".jpg", ".jpeg"},
+        "DOCUMENT": {".pdf", ".docx", ".xlsx", ".csv"},
+        "THREE_D_MODEL": {".glb", ".gltf", ".obj", ".ply", ".splat"},
+    }
+    if media_type not in extensions:
+        raise HTTPException(422, "Unsupported site media type")
+    filename = Path(file.filename or "upload").name
+    extension = Path(filename).suffix.lower()
+    if extension not in extensions[media_type]:
+        raise HTTPException(415, f"File extension is not supported for {media_type.lower().replace('_', ' ')}")
+
+    image_limit = int(os.getenv("AEROVA_IMAGE_UPLOAD_LIMIT_MB", "20")) * 1024 * 1024
+    video_limit = int(os.getenv("AEROVA_VIDEO_UPLOAD_LIMIT_MB", "200")) * 1024 * 1024
+    model_limit = int(os.getenv("AEROVA_MODEL_UPLOAD_LIMIT_MB", "500")) * 1024 * 1024
+    limit = model_limit if media_type == "THREE_D_MODEL" else video_limit if media_type == "VIDEO" else image_limit
+    data = await file.read(limit + 1)
+    if len(data) > limit:
+        raise HTTPException(413, f"Maximum upload size is {limit // (1024 * 1024)} MB")
+
+    mime_types = {
+        ".jpg": ("image/jpeg", b"\xff\xd8\xff"),
+        ".jpeg": ("image/jpeg", b"\xff\xd8\xff"),
+        ".png": ("image/png", b"\x89PNG\r\n\x1a\n"),
+        ".pdf": ("application/pdf", b"%PDF-"),
+        ".webm": ("video/webm", b"\x1a\x45\xdf\xa3"),
+        ".glb": ("model/gltf-binary", b"glTF"),
+        ".tif": ("image/tiff", b"II*\x00"),
+        ".tiff": ("image/tiff", b"II*\x00"),
+        ".obj": ("model/obj", None),
+        ".ply": ("application/octet-stream", b"ply"),
+        ".splat": ("application/octet-stream", None),
+        ".gltf": ("model/gltf+json", b"{"),
+        ".mp4": ("video/mp4", b"ftyp"),
+        ".mov": ("video/quicktime", b"ftyp"),
+        ".docx": ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", b"PK"),
+        ".xlsx": ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b"PK"),
+        ".csv": ("text/csv", None),
+    }
+    mime, signature = mime_types[extension]
+    if signature and signature not in data[:16]:
+        raise HTTPException(415, "File contents do not match the file type")
+
+    directory = (UPLOAD_ROOT / "media" / site.id).resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    object_name = f"{uuid.uuid4().hex}{extension}"
+    path = (directory / object_name).resolve()
+    if directory not in path.parents:
+        raise HTTPException(400, "Invalid file name")
+    path.write_bytes(data)
+    media_id = uuid.uuid4().hex
+    media = SiteMedia(
+        id=media_id,
+        site_id=site.id,
+        zone_id=zone.id if zone else None,
+        media_type=media_type,
+        category="SITE_WORKSPACE",
+        title=title or filename,
+        description=description,
+        file_name=filename,
+        mime_type=mime,
+        file_size_bytes=len(data),
+        storage_provider="LOCAL_FILESYSTEM",
+        storage_key=str(path),
+        file_sha256=hashlib.sha256(data).hexdigest(),
+        captured_at=captured_at,
+        uploaded_by=user.id,
+        upload_source="WEB",
+        is_visible=True,
+    )
+    try:
+        db.add(media)
+        if media_type == "THREE_D_MODEL":
+            db.execute(text(
+                f"INSERT INTO {DB_TABLE_PREFIX}site_3d_assets "
+                "(id,site_id,media_id,asset_name,asset_format,storage_key,status,uploaded_by) "
+                "VALUES (:id,:site_id,:media_id,:asset_name,:asset_format,:storage_key,'AVAILABLE',:uploaded_by)"
+            ), {
+                "id": uuid.uuid4().hex,
+                "site_id": site.id,
+                "media_id": media_id,
+                "asset_name": title or filename,
+                "asset_format": extension.lstrip(".").upper(),
+                "storage_key": str(path),
+                "uploaded_by": user.id,
+            })
+        audit(db, site.organization_id, user.id, "SITE_MEDIA_UPLOADED", "site_media", media_id, {
+            "site_id": site.id, "zone_id": zone.id if zone else None, "media_type": media_type,
+        })
+        db.commit()
+    except Exception:
+        db.rollback()
+        path.unlink(missing_ok=True)
+        raise
+    return {
+        "id": media_id,
+        "site_id": site.id,
+        "zone_id": zone.id if zone else None,
+        "media_type": media_type,
+        "file_name": filename,
+        "mime_type": mime,
+        "file_size_bytes": len(data),
+        "captured_at": captured_at.isoformat() if captured_at else None,
+        "download_url": f"{API}/site-media/{media_id}",
+    }
+
+@app.get(f"{API}/sites/{{site_id}}/media")
+def list_site_media(site_id: str, zone_id: str | None = None, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    site = site_for_user(db, user, site_id)
+    if zone_id and not db.query(Zone).filter_by(id=zone_id, site_id=site.id).first():
+        raise HTTPException(422, "Zone does not belong to this site")
+    query = db.query(SiteMedia).filter_by(site_id=site.id, is_visible=True)
+    if zone_id:
+        query = query.filter_by(zone_id=zone_id)
+    return [{
+        "id": item.id,
+        "site_id": item.site_id,
+        "zone_id": item.zone_id,
+        "media_type": item.media_type,
+        "title": item.title,
+        "file_name": item.file_name,
+        "mime_type": item.mime_type,
+        "file_size_bytes": item.file_size_bytes,
+        "captured_at": item.captured_at.isoformat() if item.captured_at else None,
+        "created_at": item.created_at.isoformat() if item.created_at else None,
+        "download_url": f"{API}/site-media/{item.id}",
+    } for item in query.order_by(desc(SiteMedia.created_at)).limit(500).all()]
+
+@app.get(f"{API}/site-media/{{media_id}}")
+def download_site_media(media_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    media = db.get(SiteMedia, media_id)
+    if not media or not media.is_visible:
+        raise HTTPException(404, "Site media not found")
+    site_for_user(db, user, media.site_id)
+    path = Path(media.storage_key).resolve()
+    if not path.is_file():
+        raise HTTPException(404, "Stored media is unavailable")
+    return FileResponse(path, media_type=media.mime_type, filename=media.file_name)
+
 @app.get(f"{API}/assets/{{asset_id}}")
 def download_asset(asset_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
     asset = db.get(SiteAsset, asset_id)
@@ -407,6 +582,466 @@ def download_asset(asset_id: str, user: User = Depends(current_user), db: Sessio
     path = Path(asset.object_key).resolve()
     if not path.is_file(): raise HTTPException(404, "Stored file is unavailable")
     return FileResponse(path, media_type=asset.mime_type, filename=asset.filename)
+
+@app.post(f"{API}/sites/{{site_id}}/zones/{{zone_id}}/captures", status_code=201)
+async def upload_capture(
+    site_id: str,
+    zone_id: str,
+    capture_date: date = Form(...),
+    photos: list[UploadFile] = File(default=[]),
+    videos: list[UploadFile] = File(default=[]),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    site = site_for_user(db, user, site_id)
+    require_role(membership_for(db, user, site.organization_id), ROLES_OPERATOR)
+    zone = db.query(Zone).filter_by(id=zone_id, site_id=site.id).first()
+    if not zone:
+        raise HTTPException(422, "Zone does not belong to this site")
+    if capture_date > date.today():
+        raise HTTPException(422, "Capture date cannot be in the future")
+    if not photos and not videos:
+        raise HTTPException(422, "Add at least one photograph or video")
+
+    image_limit = int(os.getenv("AEROVA_IMAGE_UPLOAD_LIMIT_MB", "20")) * 1024 * 1024
+    video_limit = int(os.getenv("AEROVA_VIDEO_UPLOAD_LIMIT_MB", "200")) * 1024 * 1024
+    batch_limit = int(os.getenv("AEROVA_CAPTURE_BATCH_LIMIT_MB", "900")) * 1024 * 1024
+    image_formats = {
+        ".jpg": ("image/jpeg", b"\xff\xd8\xff"),
+        ".jpeg": ("image/jpeg", b"\xff\xd8\xff"),
+        ".png": ("image/png", b"\x89PNG\r\n\x1a\n"),
+    }
+    video_formats = {".mp4", ".mov", ".webm"}
+
+    session = CaptureSession(
+        site_id=site.id,
+        zone_id=zone.id,
+        capture_date=capture_date,
+        uploaded_by=user.id,
+        status="UPLOADED",
+    )
+    db.add(session)
+    db.flush()
+    directory = (UPLOAD_ROOT / "captures" / site.id / zone.id / session.id).resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    media_rows = []
+    total_bytes = 0
+
+    try:
+        for upload in [*photos, *videos]:
+            filename = Path(upload.filename or "upload").name
+            ext = Path(filename).suffix.lower()
+            is_photo = upload in photos
+            if is_photo and ext not in image_formats:
+                raise HTTPException(415, "Photographs must be JPG, JPEG or PNG")
+            if not is_photo and ext not in video_formats:
+                raise HTTPException(415, "Videos must be MP4, MOV or WebM")
+            limit = image_limit if is_photo else video_limit
+            data = await upload.read(limit + 1)
+            if len(data) > limit:
+                raise HTTPException(413, f"Maximum upload size is {limit // (1024 * 1024)} MB")
+            total_bytes += len(data)
+            if total_bytes > batch_limit:
+                raise HTTPException(413, f"Maximum capture batch size is {batch_limit // (1024 * 1024)} MB")
+
+            if is_photo:
+                mime, magic = image_formats[ext]
+                if not data.startswith(magic):
+                    raise HTTPException(415, "File contents do not match the photograph type")
+            else:
+                if ext == ".webm" and not data.startswith(b"\x1a\x45\xdf\xa3"):
+                    raise HTTPException(415, "File contents do not match the video type")
+                if ext in {".mp4", ".mov"} and b"ftyp" not in data[:16] and b"qt  " not in data[:16]:
+                    raise HTTPException(415, "File contents do not match the video type")
+                mime = {"mp4": "video/mp4", "mov": "video/quicktime", "webm": "video/webm"}[ext.lstrip(".")]
+
+            object_name = f"{uuid.uuid4().hex}{ext}"
+            path = (directory / object_name).resolve()
+            if directory not in path.parents:
+                raise HTTPException(400, "Invalid file name")
+            path.write_bytes(data)
+            media = CaptureMedia(
+                session_id=session.id,
+                media_type="PHOTO" if is_photo else "VIDEO",
+                original_filename=filename,
+                mime_type=mime,
+                size_bytes=len(data),
+                storage_key=str(path),
+            )
+            db.add(media)
+            media_rows.append(media)
+            db.add(SiteMedia(
+                id=uuid.uuid4().hex,
+                site_id=site.id,
+                zone_id=zone.id,
+                media_type="PHOTO" if is_photo else "VIDEO",
+                category="SITE_CAPTURE",
+                title=filename,
+                file_name=filename,
+                mime_type=mime,
+                file_size_bytes=len(data),
+                storage_provider="LOCAL_FILESYSTEM",
+                storage_key=str(path),
+                file_sha256=hashlib.sha256(data).hexdigest(),
+                captured_at=datetime.combine(capture_date, datetime.min.time(), tzinfo=timezone.utc),
+                uploaded_by=user.id,
+                upload_source="WEB",
+                is_visible=True,
+            ))
+
+        photo_count = sum(row.media_type == "PHOTO" for row in media_rows)
+        job = ReconstructionJob(
+            site_id=site.id,
+            zone_id=zone.id,
+            capture_session_id=session.id,
+            status="WAITING_FOR_PROCESSOR" if photo_count >= 3 else "NEEDS_MORE_CAPTURES",
+            stage="waiting_for_processor" if photo_count >= 3 else "capture_guidance",
+            created_by=user.id,
+        )
+        db.add(job)
+        audit(db, site.organization_id, user.id, "CAPTURE_SESSION_CREATED", "capture_session", session.id, {
+            "site_id": site.id,
+            "zone_id": zone.id,
+            "capture_date": capture_date.isoformat(),
+            "photo_count": photo_count,
+            "video_count": len(videos),
+        })
+        db.commit()
+        db.refresh(session)
+    except Exception:
+        db.rollback()
+        for path in directory.glob("*"):
+            if path.is_file():
+                path.unlink()
+        raise
+
+    guidance = None
+    if photo_count == 1:
+        guidance = "A single photograph is stored for documentation, but a single view is insufficient for reliable 3D reconstruction."
+    elif photo_count < 10:
+        guidance = "Capture more overlapping photographs from different angles to improve reconstruction coverage."
+
+    return {
+        "id": session.id,
+        "site_id": session.site_id,
+        "zone_id": session.zone_id,
+        "capture_date": session.capture_date.isoformat(),
+        "status": session.status,
+        "created_at": session.created_at.isoformat(),
+        "photo_count": photo_count,
+        "video_count": sum(row.media_type == "VIDEO" for row in media_rows),
+        "guidance": guidance,
+        "reconstruction_job_id": job.id,
+        "reconstruction_status": job.status,
+    }
+
+@app.get(f"{API}/sites/{{site_id}}/captures")
+def capture_history(site_id: str, zone_id: str | None = None, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    site = site_for_user(db, user, site_id)
+    query = db.query(CaptureSession).filter_by(site_id=site.id)
+    if zone_id:
+        if not db.query(Zone).filter_by(id=zone_id, site_id=site.id).first():
+            raise HTTPException(422, "Zone does not belong to this site")
+        query = query.filter_by(zone_id=zone_id)
+
+    sessions = query.order_by(desc(CaptureSession.capture_date), desc(CaptureSession.created_at)).all()
+    zone_names = {str(zone.id): zone.name for zone in db.query(Zone).filter_by(site_id=site.id).all()}
+    rows = []
+    for session in sessions:
+        media = db.query(CaptureMedia).filter_by(session_id=session.id).order_by(CaptureMedia.created_at).all()
+        job = db.query(ReconstructionJob).filter_by(capture_session_id=session.id).order_by(desc(ReconstructionJob.created_at)).first()
+        rows.append({
+            "id": session.id,
+            "zone_id": session.zone_id,
+            "zone_name": zone_names.get(str(session.zone_id), "Unknown zone"),
+            "capture_date": session.capture_date.isoformat(),
+            "status": session.status,
+            "created_at": session.created_at.isoformat(),
+            "photo_count": sum(row.media_type == "PHOTO" for row in media),
+            "video_count": sum(row.media_type == "VIDEO" for row in media),
+            "reconstruction_status": job.status if job else None,
+            "reconstruction_stage": job.stage if job else None,
+            "media": [{
+                "id": row.id,
+                "media_type": row.media_type,
+                "filename": row.original_filename,
+                "mime_type": row.mime_type,
+                "size_bytes": row.size_bytes,
+                "download_url": f"{API}/captures/{row.id}",
+            } for row in media],
+        })
+    return rows
+
+@app.get(f"{API}/captures/{{media_id}}")
+def download_capture_media(media_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    media = db.get(CaptureMedia, media_id)
+    if not media:
+        raise HTTPException(404, "Capture media not found")
+    session = db.get(CaptureSession, media.session_id)
+    if not session:
+        raise HTTPException(404, "Capture session not found")
+    site_for_user(db, user, session.site_id)
+    path = Path(media.storage_key).resolve()
+    if not path.is_file():
+        raise HTTPException(404, "Stored capture media is unavailable")
+    return FileResponse(path, media_type=media.mime_type, filename=media.original_filename)
+
+def require_reconstruction_worker(provided_key):
+    expected_key = os.getenv("AEROVA_RECONSTRUCTION_KEY")
+    if not expected_key:
+        raise HTTPException(503, "Reconstruction worker integration is not configured")
+    if not secrets.compare_digest(provided_key or "", expected_key):
+        raise HTTPException(401, "Invalid reconstruction worker credential")
+
+@app.get(f"{API}/internal/reconstruction-jobs/next")
+def next_reconstruction_job(x_reconstruction_key: str = Header(default=""), db: Session = Depends(get_db)):
+    require_reconstruction_worker(x_reconstruction_key)
+    job = db.query(ReconstructionJob).filter_by(status="WAITING_FOR_PROCESSOR").order_by(
+        ReconstructionJob.created_at
+    ).first()
+    if not job:
+        return {"job": None}
+    changed = db.query(ReconstructionJob).filter_by(
+        id=job.id, status="WAITING_FOR_PROCESSOR"
+    ).update({
+        ReconstructionJob.status: "PROCESSING",
+        ReconstructionJob.stage: "processor_started",
+        ReconstructionJob.updated_at: now(),
+    }, synchronize_session=False)
+    if not changed:
+        db.rollback()
+        return {"job": None}
+    db.commit()
+    session = db.get(CaptureSession, job.capture_session_id)
+    media = db.query(CaptureMedia).filter_by(session_id=job.capture_session_id).all()
+    site = db.get(Site, job.site_id)
+    zone = db.get(Zone, job.zone_id)
+    boundary = db.query(SiteMapConfig).filter_by(site_id=job.site_id).first()
+    return {
+        "job": {
+            "id": job.id,
+            "site_id": job.site_id,
+            "site_name": site.name if site else None,
+            "zone_id": job.zone_id,
+            "zone_name": zone.name if zone else None,
+            "capture_session_id": job.capture_session_id,
+            "capture_date": session.capture_date.isoformat() if session else None,
+            "media": [{
+                "id": item.id,
+                "media_type": item.media_type,
+                "filename": item.original_filename,
+                "mime_type": item.mime_type,
+                "download_url": f"{API}/internal/captures/{item.id}",
+            } for item in media],
+            "site_boundary_geojson": boundary.geometry_geojson if boundary else None,
+            "zone_reference": {
+                "centroid_lat": zone.centroid_lat,
+                "centroid_lon": zone.centroid_lon,
+                "zone_code": zone.zone_code,
+            } if zone else None,
+            "output_contract": {
+                "format": "GLB mesh or Gaussian PLY splat",
+                "alignment": {
+                    "coordinate_system": "SITE_LOCAL_METERS",
+                    "reference_type": "SITE_BOUNDARY or GROUND_CONTROL_POINTS",
+                    "reference_id": "id of the actual boundary or measured control-point set",
+                    "transform": "16 finite column-major matrix values mapping model coordinates to site coordinates",
+                },
+            },
+        }
+    }
+
+@app.get(f"{API}/internal/captures/{{media_id}}")
+def download_capture_for_worker(media_id: str, x_reconstruction_key: str = Header(default=""), db: Session = Depends(get_db)):
+    require_reconstruction_worker(x_reconstruction_key)
+    media = db.get(CaptureMedia, media_id)
+    if not media:
+        raise HTTPException(404, "Capture media not found")
+    path = Path(media.storage_key).resolve()
+    if not path.is_file():
+        raise HTTPException(404, "Stored capture media is unavailable")
+    return FileResponse(path, media_type=media.mime_type, filename=media.original_filename)
+
+@app.post(f"{API}/internal/reconstruction-jobs/{{job_id}}/result")
+async def submit_reconstruction_result(
+    job_id: str,
+    status: str = Form(...),
+    model_file: UploadFile | None = File(default=None),
+    spatial_alignment: str | None = Form(default=None),
+    quality_score: float | None = Form(default=None),
+    quality_report: str | None = Form(default=None),
+    error_message: str | None = Form(default=None),
+    x_reconstruction_key: str = Header(default=""),
+    db: Session = Depends(get_db),
+):
+    require_reconstruction_worker(x_reconstruction_key)
+    job = db.get(ReconstructionJob, job_id)
+    if not job:
+        raise HTTPException(404, "Reconstruction job not found")
+    if job.status != "PROCESSING":
+        raise HTTPException(409, "Reconstruction job is not currently processing")
+
+    if status == "FAILED":
+        job.status = "FAILED"
+        job.stage = "failed"
+        job.error_message = (error_message or "Processor reported a failure")[:2000]
+        job.updated_at = now()
+        db.commit()
+        return {"id": job.id, "status": job.status, "error_message": job.error_message}
+    if status != "MODEL_READY" or not model_file:
+        raise HTTPException(422, "A successful result requires status MODEL_READY and a GLB or Gaussian PLY model file")
+    model_format = Path(model_file.filename or "").suffix.lower().lstrip(".")
+    if model_format not in {"glb", "ply"}:
+        raise HTTPException(415, "Reconstruction model must be GLB or Gaussian PLY")
+    max_model_size = int(os.getenv("AEROVA_MODEL_UPLOAD_LIMIT_MB", "500")) * 1024 * 1024
+    model_data = await model_file.read(max_model_size + 1)
+    if len(model_data) > max_model_size:
+        raise HTTPException(413, "Reconstruction model exceeds the configured size limit")
+    if model_format == "glb":
+        if (
+            len(model_data) < 12
+            or model_data[:4] != b"glTF"
+            or int.from_bytes(model_data[4:8], "little") != 2
+            or int.from_bytes(model_data[8:12], "little") != len(model_data)
+        ):
+            raise HTTPException(415, "Model file is not a valid GLB asset")
+    elif (
+        not model_data.startswith(b"ply\n")
+        and not model_data.startswith(b"ply\r\n")
+    ) or b"end_header" not in model_data[:1024 * 1024]:
+        raise HTTPException(415, "Model file is not a valid PLY asset")
+    try:
+        alignment = json.loads(spatial_alignment or "")
+        report = json.loads(quality_report) if quality_report else {}
+        transform = alignment.get("transform")
+        if (
+            alignment.get("reference_type") not in {"SITE_BOUNDARY", "GROUND_CONTROL_POINTS"}
+            or not alignment.get("reference_id")
+            or alignment.get("coordinate_system") != "SITE_LOCAL_METERS"
+            or not isinstance(transform, list)
+            or len(transform) != 16
+            or any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) for value in transform)
+        ):
+            raise ValueError("Spatial alignment must include a real reference and a finite 4x4 transform")
+        if not isinstance(report, dict):
+            raise ValueError("Quality report must be a JSON object")
+        if quality_score is None or not 0 <= quality_score <= 1:
+            raise ValueError("A quality score between 0 and 1 is required")
+        if report.get("accepted") is not True:
+            raise ValueError("Quality report must explicitly mark the reconstruction accepted")
+    except (json.JSONDecodeError, AttributeError, TypeError, ValueError) as exc:
+        raise HTTPException(422, f"Invalid reconstruction metadata: {exc}") from exc
+
+    version_number = (db.query(func.max(ReconstructionVersion.version)).filter_by(
+        site_id=job.site_id, zone_id=job.zone_id
+    ).scalar() or 0) + 1
+    directory = (UPLOAD_ROOT / "reconstructions" / job.site_id / job.zone_id).resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    path = (directory / f"{uuid.uuid4().hex}.{model_format}").resolve()
+    if directory not in path.parents:
+        raise HTTPException(400, "Invalid reconstruction model path")
+    path.write_bytes(model_data)
+    session = db.get(CaptureSession, job.capture_session_id)
+    version = ReconstructionVersion(
+        site_id=job.site_id,
+        zone_id=job.zone_id,
+        job_id=job.id,
+        version=version_number,
+        capture_date=session.capture_date if session else date.today(),
+        model_storage_key=str(path),
+        model_format=model_format,
+        spatial_alignment=alignment,
+        quality_score=quality_score,
+        quality_report=report,
+        status="REVIEW",
+        created_by=job.created_by,
+    )
+    db.add(version)
+    job.status = "REVIEW"
+    job.stage = "awaiting_publication_review"
+    job.error_message = None
+    job.updated_at = now()
+    try:
+        db.commit()
+        db.refresh(version)
+    except Exception:
+        db.rollback()
+        path.unlink(missing_ok=True)
+        raise
+    return {"id": version.id, "version": version.version, "status": version.status, "quality_score": version.quality_score}
+
+@app.get(f"{API}/sites/{{site_id}}/reconstructions")
+def list_reconstructions(site_id: str, zone_id: str | None = None, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    site = site_for_user(db, user, site_id)
+    query = db.query(ReconstructionVersion).filter_by(site_id=site.id)
+    if zone_id:
+        if not db.query(Zone).filter_by(id=zone_id, site_id=site.id).first():
+            raise HTTPException(422, "Zone does not belong to this site")
+        query = query.filter_by(zone_id=zone_id)
+    return [{
+        "id": version.id,
+        "zone_id": version.zone_id,
+        "zone_name": db.get(Zone, version.zone_id).name if db.get(Zone, version.zone_id) else "Unknown zone",
+        "version": version.version,
+        "capture_date": version.capture_date.isoformat(),
+        "model_format": version.model_format,
+        "status": version.status,
+        "quality_score": version.quality_score,
+        "quality_report": version.quality_report,
+        "spatial_alignment": version.spatial_alignment,
+        "created_at": version.created_at.isoformat(),
+        "published_at": version.published_at.isoformat() if version.published_at else None,
+        "model_url": f"{API}/reconstruction-versions/{version.id}/model" if version.status in {"PUBLISHED", "ARCHIVED"} else None,
+    } for version in query.order_by(ReconstructionVersion.zone_id, desc(ReconstructionVersion.version)).all()]
+
+@app.post(f"{API}/reconstruction-versions/{{version_id}}/publish")
+def publish_reconstruction(version_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    version = db.get(ReconstructionVersion, version_id)
+    if not version:
+        raise HTTPException(404, "Reconstruction version not found")
+    site = site_for_user(db, user, version.site_id)
+    require_role(membership_for(db, user, site.organization_id), ROLES_OPERATOR)
+    if version.status != "REVIEW":
+        raise HTTPException(409, "Only a reconstruction awaiting review can be published")
+    if version.quality_score is None or (version.quality_report or {}).get("accepted") is not True:
+        raise HTTPException(409, "The reconstruction has not passed processor quality review")
+    if not Path(version.model_storage_key).is_file():
+        raise HTTPException(409, "The reconstruction model file is unavailable")
+    for previous in db.query(ReconstructionVersion).filter_by(
+        site_id=site.id, zone_id=version.zone_id, status="PUBLISHED"
+    ).all():
+        previous.status = "ARCHIVED"
+    version.status = "PUBLISHED"
+    version.published_at = now()
+    job = db.get(ReconstructionJob, version.job_id)
+    if job:
+        job.status = "PUBLISHED"
+        job.stage = "published"
+        job.updated_at = now()
+    audit(db, site.organization_id, user.id, "RECONSTRUCTION_PUBLISHED", "reconstruction_version", version.id, {
+        "zone_id": version.zone_id,
+        "version": version.version,
+    })
+    db.commit()
+    return {
+        "id": version.id,
+        "zone_id": version.zone_id,
+        "version": version.version,
+        "status": version.status,
+        "published_at": version.published_at.isoformat(),
+    }
+
+@app.get(f"{API}/reconstruction-versions/{{version_id}}/model")
+def download_reconstruction_model(version_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    version = db.get(ReconstructionVersion, version_id)
+    if not version or version.status not in {"PUBLISHED", "ARCHIVED"}:
+        raise HTTPException(404, "Published reconstruction model not found")
+    site_for_user(db, user, version.site_id)
+    path = Path(version.model_storage_key).resolve()
+    if not path.is_file():
+        raise HTTPException(404, "Stored reconstruction model is unavailable")
+    media_type = "model/gltf-binary" if version.model_format == "glb" else "application/octet-stream"
+    return FileResponse(path, media_type=media_type, filename=f"zone-{version.zone_id}-v{version.version}.{version.model_format}")
 
 @app.post(f"{API}/devices/provision", status_code=201)
 def provision_device(body: DeviceProvision, user: User = Depends(current_user), db: Session = Depends(get_db)):
@@ -492,14 +1127,94 @@ def telemetry_history(site_id: str, limit: int = 100, source_type: str | None = 
         if not device: raise HTTPException(404,"Device not found")
         q=q.filter_by(device_id=device.id)
     records=q.order_by(desc(TelemetryEvent.received_at)).limit(min(max(limit,1),1000)).all()
+    if not records:
+        reading_since = now()-timedelta(days={"today":1,"24 hours":1,"7 days":7,"30 days":30}[range.lower()]) if range else None
+        readings = reading_events(
+            db, site.id, zone_id=zone_id,
+            source_type=source_type.upper() if source_type else None,
+            device_id=device.id if device_uid else None,
+            since=reading_since, limit=min(max(limit, 1), 1000),
+        )
+        return {"items":[event_json(x) for x in readings],"count":len(readings)}
     return {"items":[event_json(x) for x in reversed(records)],"count":len(records)}
 
 def event_json(x): return {"event_id":x.event_id,"device_uid":x.device.device_uid if x.device else None,"zone_id":x.zone_id,"source_type":x.source_type,"metrics":x.metrics,"states":x.states,"quality":x.quality,"received_at_utc":x.received_at.isoformat(),"device_uptime_ms":x.device_uptime_ms}
 
+READING_METRICS = {
+    "PM10": "pm10_ug_m3",
+    "PM25": "pm25_ug_m3",
+    "TEMPERATURE": "temperature_c",
+    "HUMIDITY": "humidity_pct",
+    "SOIL_MOISTURE": "soil_moisture_pct",
+    "WIND_SPEED": "wind_speed_kmh",
+    "WIND_DIRECTION": "wind_direction_deg",
+    "RAIN": "rain_detected",
+    "GAS": "gas_ppm",
+    "TANK_LEVEL": "tank_level_pct",
+    "WATER_FLOW": "water_flow_lpm",
+    "NOISE": "noise_db",
+}
+
+def reading_events(db, site_id, zone_id=None, source_type=None, device_id=None, since=None, limit=1000):
+    query = db.query(SensorReading).filter_by(site_id=site_id)
+    if zone_id:
+        query = query.filter_by(zone_id=zone_id)
+    if source_type:
+        query = query.filter(SensorReading.source_type == source_type)
+    if device_id:
+        query = query.filter_by(device_id=device_id)
+    if since:
+        query = query.filter(SensorReading.observed_at >= since)
+    rows = query.order_by(
+        desc(SensorReading.observed_at),
+        desc(SensorReading.id),
+    ).limit(min(max(limit, 1) * 20, 20000)).all()
+    grouped = {}
+    for row in rows:
+        key = (row.zone_id, row.device_id, row.source_type, row.quality, row.observed_at)
+        event = grouped.setdefault(key, {
+            "event_id": f"READING-{row.device_id or 'SITE'}-{row.observed_at.isoformat()}",
+            "zone_id": row.zone_id,
+            "source_type": row.source_type,
+            "metrics": {},
+            "states": {},
+            "quality": row.quality or "UNKNOWN",
+            "received_at": row.observed_at,
+            "device_uptime_ms": None,
+            "device": db.get(Device, row.device_id) if row.device_id else None,
+        })
+        metric = READING_METRICS.get(row.metric_code.upper(), row.metric_code.lower())
+        value = row.value if row.value is not None else row.value_text
+        if row.metric_code.upper() == "RAIN":
+            event["states"][metric] = bool(value)
+        else:
+            event["metrics"][metric] = value
+    result = [
+        SimpleNamespace(
+            event_id=item["event_id"],
+            zone_id=item["zone_id"],
+            source_type=item["source_type"],
+            metrics=item["metrics"],
+            states=item["states"],
+            quality=item["quality"],
+            received_at=item["received_at"],
+            device_uptime_ms=item["device_uptime_ms"],
+            device=item["device"],
+            payload={"metrics": item["metrics"], "states": item["states"]},
+            processing_status=item["quality"],
+        )
+        for item in grouped.values()
+    ]
+    return list(reversed(result[:limit]))
+
 def latest_by_zone(db, site_id, zone_id=None):
     q=db.query(TelemetryEvent).filter_by(site_id=site_id)
     if zone_id: q=q.filter_by(zone_id=zone_id)
-    return q.order_by(desc(TelemetryEvent.received_at)).first()
+    event = q.order_by(desc(TelemetryEvent.received_at)).first()
+    if event:
+        return event
+    rows = reading_events(db, site_id, zone_id=zone_id, limit=1)
+    return rows[-1] if rows else None
 
 def risk_for(site, event, thresholds=None, at=None):
     at=at or now()
@@ -507,7 +1222,8 @@ def risk_for(site, event, thresholds=None, at=None):
     received=event.received_at
     age=(at-received).total_seconds()
     if age<0: age=0
-    if age>60: return {"score":None,"level":"UNKNOWN","reasons":["Latest data is stale"],"data_quality":"STALE","age_seconds":round(age)}
+    freshness_limit = 600 if event.source_type == "SIMULATION" else 60
+    if age>freshness_limit: return {"score":None,"level":"UNKNOWN","reasons":["Latest data is stale"],"data_quality":"STALE","age_seconds":round(age)}
     m=event.metrics or {}; thresholds=thresholds or {}; score=0; reasons=[]; available=False
     pm10=m.get("pm10_ug_m3"); pm25=m.get("pm25_ug_m3")
     for key,value in (("PM10",pm10),("PM2.5",pm25)):
@@ -526,14 +1242,37 @@ def risk_for(site, event, thresholds=None, at=None):
     if states.get("rain_detected") is True: score=max(0,score-12); reasons.append("Rain detected; reassess suppression need")
     if not available: return {"score":None,"level":"UNKNOWN","reasons":["Fresh event has no usable particulate reading"],"data_quality":"INSUFFICIENT"}
     level="CRITICAL" if score>=85 else "HIGH" if score>=60 else "MODERATE" if score>=35 else "LOW"
-    return {"score":score,"level":level,"reasons":reasons or ["Fresh readings below configured thresholds"],"data_quality":"VALID","age_seconds":round(age),"rule_version":"aerova-rules-1","source_type":event.source_type}
+    return {"score":score,"level":level,"reasons":reasons or ["Fresh readings below configured thresholds"],"data_quality":"SIMULATED" if event.source_type == "SIMULATION" else "VALID","age_seconds":round(age),"rule_version":"aerova-rules-1","source_type":event.source_type}
 
 @app.get(f"{API}/sites/{{site_id}}/risk")
 def site_risk(site_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
     site=site_for_user(db,user,site_id); rows=[]
     for zone in db.query(Zone).filter_by(site_id=site.id).all():
         event=latest_by_zone(db,site.id,zone.id); assessment=risk_for(site,event,thresholds_for_zone(db,zone.id))
-        rows.append({"zone_id":zone.id,"zone_code":zone.zone_code,"zone_name":zone.name,**assessment})
+        stored_assessment=db.query(RiskAssessment).filter_by(
+            site_id=site.id,zone_id=zone.id
+        ).order_by(desc(RiskAssessment.assessed_at)).first()
+        predictions=db.execute(text(
+            f"SELECT id,metric_code,horizon_minutes,predicted_value,unit,predicted_risk,"
+            f"confidence,model_version,generated_at,source_type "
+            f"FROM {DB_TABLE_PREFIX}predictions WHERE site_id=:site_id AND zone_id=:zone_id "
+            "ORDER BY generated_at DESC LIMIT 20"
+        ),{"site_id":site.id,"zone_id":zone.id}).mappings().all()
+        rows.append({
+            "zone_id":zone.id,"zone_code":zone.zone_code,"zone_name":zone.name,**assessment,
+            "stored_assessment":{
+                "level":stored_assessment.risk_level,
+                "score":stored_assessment.risk_score,
+                "source_type":stored_assessment.source_type,
+                "assessed_at":stored_assessment.assessed_at.isoformat() if stored_assessment.assessed_at else None,
+                "explanation":stored_assessment.explanation,
+                "confidence":stored_assessment.confidence,
+            } if stored_assessment else None,
+            "predictions":[{
+                **dict(prediction),
+                "generated_at":prediction["generated_at"].isoformat() if prediction["generated_at"] else None,
+            } for prediction in predictions],
+        })
     known=[x["score"] for x in rows if x.get("score") is not None]
     return {"site_id":site.id,"overall":max(known) if known else None,"level":max(rows,key=lambda x:(x.get("score") or -1))["level"] if known else "UNKNOWN","zones":rows,"calculated_at":now().isoformat()}
 
@@ -543,7 +1282,19 @@ def list_devices(site_id: str, user: User = Depends(current_user), db: Session =
     rows=[]
     for d in db.query(Device).filter_by(site_id=site.id).order_by(Device.name).all():
         fresh=bool(d.last_seen_at and d.last_seen_at>=now()-timedelta(seconds=60))
-        rows.append({"id":d.id,"device_uid":d.device_uid,"name":d.name,"device_type":d.device_type,"source_type":d.source_type,"zone_id":d.zone_id,"enabled":d.enabled,"last_seen_at":d.last_seen_at.isoformat() if d.last_seen_at else None,"status":"CONNECTED" if fresh else "OFFLINE" if d.last_seen_at else "NO DATA"})
+        rows.append({
+            "id":d.id,
+            "device_uid":d.device_uid,
+            "name":d.name,
+            "device_type":d.device_type,
+            "source_type":d.source_type,
+            "zone_id":d.zone_id,
+            "enabled":d.enabled,
+            "recorded_status":d.status,
+            "last_seen_at":d.last_seen_at.isoformat() if d.last_seen_at else None,
+            "calibration_due":d.calibration_due.isoformat() if d.calibration_due else None,
+            "status":"CONNECTED" if fresh else "OFFLINE" if d.last_seen_at else "NO DATA",
+        })
     return rows
 
 @app.patch(f"{API}/devices/{{device_id}}")
@@ -584,6 +1335,12 @@ def overview(site_id: str, range: str = "24 hours", source: str | None = None, z
     if source_value: latest_q=latest_q.filter_by(source_type=source_value)
     if selected_device: latest_q=latest_q.filter_by(device_id=selected_device.id)
     latest=latest_q.order_by(desc(TelemetryEvent.received_at)).first()
+    if not latest:
+        reading_rows = reading_events(
+            db, site.id, zone_id=zone_id, source_type=source_value,
+            device_id=selected_device.id if selected_device else None, limit=1,
+        )
+        latest = reading_rows[-1] if reading_rows else None
     risk=site_risk_compute(site,zones,db); alerts=db.query(Alert).filter_by(site_id=site.id,status="ACTIVE").count()
     fresh_q=db.query(Device).filter_by(site_id=site.id,enabled=True).filter(Device.last_seen_at >= now()-timedelta(seconds=60))
     if selected_device: fresh_q=fresh_q.filter_by(id=selected_device.id)
@@ -594,6 +1351,20 @@ def overview(site_id: str, range: str = "24 hours", source: str | None = None, z
     if source_value: event_q=event_q.filter(TelemetryEvent.source_type==source_value)
     if selected_device: event_q=event_q.filter_by(device_id=selected_device.id)
     events=event_q.order_by(TelemetryEvent.received_at).limit(1000).all()
+    if not events:
+        events = reading_events(
+            db, site.id, zone_id=zone_id, source_type=source_value,
+            device_id=selected_device.id if selected_device else None,
+            since=since, limit=1000,
+        )
+    latest_pm25=next(
+        (event for event in reversed(events) if event.metrics.get("pm25_ug_m3") is not None),
+        None,
+    )
+    latest_pm10=next(
+        (event for event in reversed(events) if event.metrics.get("pm10_ug_m3") is not None),
+        None,
+    )
     series=[]
     for e in events:
         m=e.metrics or {}
@@ -605,7 +1376,19 @@ def overview(site_id: str, range: str = "24 hours", source: str | None = None, z
         ResourceMeasurement.occurred_at>=day_start,
     ).scalar()
     return {"site_id":site.id,"source":source,"last_updated_at":latest.received_at.isoformat() if latest else None,
-            "kpis":{"pm25":pm.get("pm25_ug_m3"),"pm10":pm.get("pm10_ug_m3"),"risk_level":risk["level"],"active_alerts":alerts,"connected_devices":fresh,"tank_level_pct":pm.get("tank_level_pct"),"water_today_litres":float(water_today or 0)},
+            "kpis":{
+                "pm25":latest_pm25.metrics.get("pm25_ug_m3"),
+                "pm25_observed_at":latest_pm25.received_at.isoformat() if latest_pm25 else None,
+                "pm25_source_type":latest_pm25.source_type if latest_pm25 else None,
+                "pm25_quality":latest_pm25.quality if latest_pm25 else None,
+                "pm10":latest_pm10.metrics.get("pm10_ug_m3"),
+                "pm10_observed_at":latest_pm10.received_at.isoformat() if latest_pm10 else None,
+                "pm10_source_type":latest_pm10.source_type if latest_pm10 else None,
+                "pm10_quality":latest_pm10.quality if latest_pm10 else None,
+                "risk_level":risk["level"],"active_alerts":alerts,
+                "connected_devices":fresh,"tank_level_pct":pm.get("tank_level_pct"),
+                "water_today_litres":float(water_today or 0),
+            },
             "zones":[{"id":z.id,"zone_code":z.zone_code,"name":z.name,"type":z.zone_type,"risk":risk["zones"].get(z.id),"latest":event_json(latest_by_zone(db,site.id,z.id)) if latest_by_zone(db,site.id,z.id) else None} for z in zones],"series":series,"data_quality":risk["data_quality"]}
 
 def site_risk_compute(site,zones,db):
@@ -620,6 +1403,68 @@ def site_risk_compute(site,zones,db):
 def map_state(site_id: str, user: User=Depends(current_user), db: Session=Depends(get_db)):
     site=site_for_user(db,user,site_id); config=db.query(SiteMapConfig).filter_by(site_id=site.id).first(); zones=db.query(Zone).filter_by(site_id=site.id).all()
     return {"site_id":site.id,"center":{"longitude":site.longitude,"latitude":site.latitude},"boundary_name":config.boundary_name if config else None,"boundary_geojson":config.geometry_geojson if config else None,"zones":[zone_json(z) for z in zones],"mapbox_configured":bool(os.getenv("VITE_MAPBOX_TOKEN"))}
+
+@app.get(f"{API}/sites/{{site_id}}/zone-boundaries")
+def list_zone_boundaries(site_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    site = site_for_user(db, user, site_id)
+    zones = {str(zone.id): zone for zone in db.query(Zone).filter_by(site_id=site.id).all()}
+    rows = db.query(ZoneBoundary).filter_by(site_id=site.id).all()
+    return [{
+        "zone_id": row.zone_id,
+        "zone_name": zones[row.zone_id].name,
+        "zone_code": zones[row.zone_id].zone_code,
+        "coordinate_system": row.coordinate_system,
+        "reference_id": row.reference_id,
+        "vertices": row.vertices,
+        "updated_at": row.updated_at.isoformat(),
+    } for row in rows if row.zone_id in zones]
+
+@app.put(f"{API}/zones/{{zone_id}}/boundary")
+def save_zone_boundary(zone_id: str, body: dict[str, Any], user: User = Depends(current_user), db: Session = Depends(get_db)):
+    zone = db.get(Zone, zone_id)
+    if not zone:
+        raise HTTPException(404, "Zone not found")
+    site = site_for_user(db, user, zone.site_id)
+    require_role(membership_for(db, user, site.organization_id), ROLES_OPERATOR)
+    vertices = body.get("vertices")
+    reference_id = body.get("reference_id")
+    if body.get("coordinate_system") != "SITE_LOCAL_METERS":
+        raise HTTPException(422, "Zone boundary coordinates must use SITE_LOCAL_METERS")
+    if not isinstance(reference_id, str) or not reference_id.strip():
+        raise HTTPException(422, "Provide the ID of the surveyed site-plan or ground-control reference")
+    if not isinstance(vertices, list) or len(vertices) < 3:
+        raise HTTPException(422, "Provide at least three measured 3D boundary vertices")
+    for vertex in vertices:
+        if (
+            not isinstance(vertex, list)
+            or len(vertex) != 3
+            or any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) for value in vertex)
+        ):
+            raise HTTPException(422, "Each boundary vertex must contain three finite meter coordinates")
+    if len({tuple(vertex) for vertex in vertices}) < 3:
+        raise HTTPException(422, "A zone boundary must contain at least three distinct vertices")
+    boundary = db.query(ZoneBoundary).filter_by(zone_id=zone.id).first()
+    if not boundary:
+        boundary = ZoneBoundary(zone_id=zone.id, site_id=site.id)
+    boundary.coordinate_system = "SITE_LOCAL_METERS"
+    boundary.reference_id = reference_id.strip()[:180]
+    boundary.vertices = vertices
+    boundary.updated_by = user.id
+    db.add(boundary)
+    audit(db, site.organization_id, user.id, "ZONE_BOUNDARY_UPDATED", "zone_boundary", boundary.id, {
+        "zone_id": zone.id,
+        "reference_id": boundary.reference_id,
+        "vertex_count": len(vertices),
+    })
+    db.commit()
+    db.refresh(boundary)
+    return {
+        "zone_id": zone.id,
+        "coordinate_system": boundary.coordinate_system,
+        "reference_id": boundary.reference_id,
+        "vertices": boundary.vertices,
+        "updated_at": boundary.updated_at.isoformat(),
+    }
 
 @app.get(f"{API}/sites/{{site_id}}/alerts")
 def list_alerts(site_id: str, status_filter: str | None = None, severity: str | None = None, user: User=Depends(current_user), db: Session=Depends(get_db)):
@@ -782,7 +1627,210 @@ def platform_audit(db,user,action,object_type,object_id,reason,details=None):
 @app.get(f"{API}/platform/overview")
 def platform_overview(user:User=Depends(current_user),db:Session=Depends(get_db)):
     require_platform_admin(db,user)
-    return {"total_customers":db.query(Organization).count(),"active_customers":db.query(Organization).filter_by(status="ACTIVE").count(),"active_projects":db.query(Site).filter(Site.status=="ACTIVE").count(),"customer_managers":db.query(User).filter_by(role="CUSTOMER_MANAGER").count(),"site_managers":db.query(User).filter_by(role="SITE_MANAGER").count(),"water_drivers":db.query(User).filter_by(role="WATER_DRIVER").count(),"active_water_drivers":db.query(DriverProfile).filter_by(availability="ACTIVE").count(),"connected_devices":db.query(Device).filter(Device.enabled==True,Device.last_seen_at>=now()-timedelta(seconds=60)).count(),"critical_alert_sites":db.query(Alert.site_id).filter_by(status="ACTIVE",severity="CRITICAL").distinct().count(),"recent_activity":[{"action":x.action,"object_type":x.object_type,"created_at":x.created_at.isoformat()} for x in db.query(PlatformAuditLog).order_by(desc(PlatformAuditLog.created_at)).limit(12).all()]}
+    get_scalar = lambda query: db.execute(text(query)).scalar() or 0
+    latest_reading = db.execute(text(
+        f"SELECT observed_at,source_type,quality FROM {DB_TABLE_PREFIX}sensor_readings "
+        "ORDER BY observed_at DESC LIMIT 1"
+    )).mappings().first()
+    revenue_rows = db.execute(text(
+        f"SELECT currency,SUM(amount) AS amount FROM {DB_TABLE_PREFIX}business_transactions "
+        "WHERE UPPER(transaction_status) IN ('PAID','SETTLED','COMPLETED') "
+        "GROUP BY currency ORDER BY currency"
+    )).mappings().all()
+    water_usage_rows = db.execute(text(
+        f"SELECT verification_source,SUM(quantity_litres) AS quantity_litres "
+        f"FROM {DB_TABLE_PREFIX}water_resource_events GROUP BY verification_source "
+        "ORDER BY verification_source"
+    )).mappings().all()
+    total_devices = db.query(Device).filter(Device.enabled.is_(True)).count()
+    connected_devices = db.query(Device).filter(
+        Device.enabled.is_(True),
+        Device.last_seen_at >= now()-timedelta(seconds=60),
+    ).count()
+    healthy_services = get_scalar(
+        f"SELECT COUNT(*) FROM {DB_TABLE_PREFIX}platform_service_health "
+        "WHERE UPPER(status) IN ('OK','HEALTHY','OPERATIONAL','UP')"
+    )
+    return {
+        "total_customers": db.query(Organization).count(),
+        "active_customers": db.query(Organization).filter_by(status="ACTIVE").count(),
+        "total_projects": db.query(Site).count(),
+        "active_projects": db.query(Site).filter(Site.status=="ACTIVE").count(),
+        "customer_managers": db.query(User).filter_by(role="CUSTOMER_MANAGER").count(),
+        "site_managers": db.query(User).filter_by(role="SITE_MANAGER").count(),
+        "water_drivers": db.query(User).filter_by(role="WATER_DRIVER").count(),
+        "service_providers": get_scalar(
+            f"SELECT COUNT(*) FROM {DB_TABLE_PREFIX}service_providers WHERE provider_status='ACTIVE'"
+        ),
+        "service_requests": get_scalar(f"SELECT COUNT(*) FROM {DB_TABLE_PREFIX}service_requests"),
+        "open_service_requests": get_scalar(
+            f"SELECT COUNT(*) FROM {DB_TABLE_PREFIX}service_requests "
+            "WHERE UPPER(status) NOT IN ('COMPLETED','CANCELLED','REJECTED')"
+        ),
+        "service_activity": get_scalar(f"SELECT COUNT(*) FROM {DB_TABLE_PREFIX}service_visits"),
+        "business_transactions": get_scalar(f"SELECT COUNT(*) FROM {DB_TABLE_PREFIX}business_transactions"),
+        "revenue": float(revenue_rows[0]["amount"]) if len(revenue_rows) == 1 else None,
+        "revenue_currency": revenue_rows[0]["currency"] if len(revenue_rows) == 1 else None,
+        "revenue_by_currency":[{"currency":row["currency"],"amount":float(row["amount"])} for row in revenue_rows],
+        "water_usage_litres": float(get_scalar(
+            f"SELECT COALESCE(SUM(quantity_litres),0) FROM {DB_TABLE_PREFIX}water_resource_events"
+        )),
+        "water_usage_by_source":[{
+            "source":row["verification_source"],
+            "quantity_litres":float(row["quantity_litres"]),
+        } for row in water_usage_rows],
+        "deployed_equipment": get_scalar(f"SELECT COUNT(*) FROM {DB_TABLE_PREFIX}equipment"),
+        "active_interventions": db.query(Intervention).filter(
+            Intervention.status.in_(["ACTIVE","APPROVED","EXECUTING","IN_PROGRESS"])
+        ).count(),
+        "active_alerts": db.query(Alert).filter(Alert.status.in_(["ACTIVE","ACKNOWLEDGED"])).count(),
+        "critical_alert_sites": db.query(Alert.site_id).filter_by(
+            status="ACTIVE", severity="CRITICAL"
+        ).distinct().count(),
+        "total_devices": total_devices,
+        "connected_devices": connected_devices,
+        "offline_devices": total_devices-connected_devices,
+        "latest_reading_at": latest_reading["observed_at"].isoformat() if latest_reading else None,
+        "latest_reading_source": latest_reading["source_type"] if latest_reading else None,
+        "latest_reading_quality": latest_reading["quality"] if latest_reading else None,
+        "healthy_services": healthy_services,
+        "platform_services": get_scalar(f"SELECT COUNT(*) FROM {DB_TABLE_PREFIX}platform_service_health"),
+        "recent_activity":[{"action":x.action,"object_type":x.object_type,"created_at":x.created_at.isoformat()} for x in db.query(PlatformAuditLog).order_by(desc(PlatformAuditLog.created_at)).limit(12).all()]
+    }
+
+@app.get(f"{API}/platform/services")
+def platform_services(user:User=Depends(current_user),db:Session=Depends(get_db)):
+    require_platform_admin(db,user)
+    categories = db.execute(text(
+        f"SELECT id,code,name,description,service_group,is_active "
+        f"FROM {DB_TABLE_PREFIX}service_categories ORDER BY service_group,name"
+    )).mappings().all()
+    providers = db.execute(text(
+        f"SELECT p.id,p.provider_code,p.organization_name,p.contact_name,p.email,p.phone,"
+        f"p.city,p.state,p.provider_status,p.verification_status,p.service_coverage,"
+        f"ps.id AS provider_service_id,ps.service_name,ps.description AS service_description,"
+        f"ps.pricing_model,ps.base_rate,ps.rate_unit,ps.capacity,ps.capacity_unit,"
+        f"ps.availability_status,ps.is_active AS service_active,c.id AS category_id,"
+        f"c.name AS category_name,c.code AS category_code "
+        f"FROM {DB_TABLE_PREFIX}service_providers p "
+        f"LEFT JOIN {DB_TABLE_PREFIX}provider_services ps ON ps.provider_id=p.id "
+        f"LEFT JOIN {DB_TABLE_PREFIX}service_categories c ON c.id=ps.service_category_id "
+        "ORDER BY p.organization_name,ps.service_name"
+    )).mappings().all()
+    requests = db.execute(text(
+        f"SELECT r.id,r.request_code,r.organization_id,o.name AS organization_name,"
+        f"r.site_id,s.name AS site_name,r.service_category_id,c.name AS service_name,"
+        f"r.title,r.description,r.priority,r.status,r.requested_start_at,r.requested_end_at,"
+        f"r.estimated_quantity,r.quantity_unit,r.estimated_cost,r.created_at,"
+        f"r.assigned_provider_service_id,p.organization_name AS provider_name "
+        f"FROM {DB_TABLE_PREFIX}service_requests r "
+        f"LEFT JOIN {DB_TABLE_PREFIX}organizations o ON o.id=r.organization_id "
+        f"LEFT JOIN {DB_TABLE_PREFIX}sites s ON s.id=r.site_id "
+        f"LEFT JOIN {DB_TABLE_PREFIX}service_categories c ON c.id=r.service_category_id "
+        f"LEFT JOIN {DB_TABLE_PREFIX}provider_services ps ON ps.id=r.assigned_provider_service_id "
+        f"LEFT JOIN {DB_TABLE_PREFIX}service_providers p ON p.id=ps.provider_id "
+        "ORDER BY r.created_at DESC LIMIT 500"
+    )).mappings().all()
+    return {
+        "categories": [dict(row) for row in categories],
+        "providers": [dict(row) for row in providers],
+        "requests": [dict(row) for row in requests],
+    }
+
+@app.patch(f"{API}/platform/service-providers/{{provider_id}}")
+def platform_update_service_provider(provider_id:str,body:dict[str,Any],user:User=Depends(current_user),db:Session=Depends(get_db)):
+    require_platform_admin(db,user)
+    if not set(body).issubset({"provider_status","verification_status","reason"}) or not body:
+        raise HTTPException(422,"Only provider status and verification status can be changed")
+    if body.get("provider_status") not in (None,"ACTIVE","INACTIVE","SUSPENDED"):
+        raise HTTPException(422,"Provider status must be ACTIVE, INACTIVE or SUSPENDED")
+    if body.get("verification_status") not in (None,"PENDING","VERIFIED","REJECTED"):
+        raise HTTPException(422,"Verification status must be PENDING, VERIFIED or REJECTED")
+    result = db.execute(text(
+        f"UPDATE {DB_TABLE_PREFIX}service_providers SET "
+        "provider_status=COALESCE(:provider_status,provider_status),"
+        "verification_status=COALESCE(:verification_status,verification_status) "
+        "WHERE id=:provider_id"
+    ), {
+        "provider_id": provider_id,
+        "provider_status": body.get("provider_status"),
+        "verification_status": body.get("verification_status"),
+    })
+    if result.rowcount != 1:
+        raise HTTPException(404,"Service provider not found")
+    platform_audit(db,user,"SERVICE_PROVIDER_UPDATED","service_provider",provider_id,str(body.get("reason","Provider status updated")))
+    db.commit()
+    return {"id":provider_id,"provider_status":body.get("provider_status"),"verification_status":body.get("verification_status")}
+
+@app.patch(f"{API}/platform/provider-services/{{provider_service_id}}")
+def platform_update_provider_service(provider_service_id:str,body:dict[str,Any],user:User=Depends(current_user),db:Session=Depends(get_db)):
+    require_platform_admin(db,user)
+    availability=body.get("availability_status")
+    is_active=body.get("is_active")
+    if availability not in ("AVAILABLE","LIMITED","UNAVAILABLE") and not isinstance(is_active,bool):
+        raise HTTPException(422,"Provide an availability status or an active flag")
+    if availability is not None and availability not in ("AVAILABLE","LIMITED","UNAVAILABLE"):
+        raise HTTPException(422,"Availability must be AVAILABLE, LIMITED or UNAVAILABLE")
+    result=db.execute(text(
+        f"UPDATE {DB_TABLE_PREFIX}provider_services SET "
+        "availability_status=COALESCE(:availability_status,availability_status),"
+        "is_active=COALESCE(:is_active,is_active) WHERE id=:provider_service_id"
+    ),{"provider_service_id":provider_service_id,"availability_status":availability,"is_active":is_active})
+    if result.rowcount!=1:
+        raise HTTPException(404,"Provider service not found")
+    platform_audit(db,user,"PROVIDER_SERVICE_UPDATED","provider_service",provider_service_id,str(body.get("reason","Service availability updated")))
+    db.commit()
+    return {"id":provider_service_id,"availability_status":availability,"is_active":is_active}
+
+@app.post(f"{API}/platform/service-requests/{{request_id}}/assign",status_code=201)
+def platform_assign_service_request(request_id:str,body:dict[str,str],user:User=Depends(current_user),db:Session=Depends(get_db)):
+    require_platform_admin(db,user)
+    provider_service_id=body.get("provider_service_id")
+    if not provider_service_id:
+        raise HTTPException(422,"Choose an offered provider service")
+    request_row=db.execute(text(
+        f"SELECT id,service_category_id,status FROM {DB_TABLE_PREFIX}service_requests WHERE id=:id"
+    ),{"id":request_id}).mappings().first()
+    if not request_row:
+        raise HTTPException(404,"Service request not found")
+    provider_service=db.execute(text(
+        f"SELECT ps.id,ps.provider_id,ps.service_category_id,p.provider_status,ps.availability_status,ps.is_active "
+        f"FROM {DB_TABLE_PREFIX}provider_services ps "
+        f"JOIN {DB_TABLE_PREFIX}service_providers p ON p.id=ps.provider_id WHERE ps.id=:id"
+    ),{"id":provider_service_id}).mappings().first()
+    if not provider_service or provider_service["service_category_id"]!=request_row["service_category_id"]:
+        raise HTTPException(422,"Provider service does not match the requested service")
+    if provider_service["provider_status"]!="ACTIVE" or provider_service["availability_status"]=="UNAVAILABLE" or not provider_service["is_active"]:
+        raise HTTPException(409,"The selected provider service is not available")
+    assignment_id=uuid.uuid4().hex
+    db.execute(text(
+        f"INSERT INTO {DB_TABLE_PREFIX}service_assignments "
+        "(id,service_request_id,provider_service_id,assigned_by,assignment_status) "
+        "VALUES (:id,:request_id,:provider_service_id,:assigned_by,'ASSIGNED')"
+    ),{"id":assignment_id,"request_id":request_id,"provider_service_id":provider_service_id,"assigned_by":user.id})
+    db.execute(text(
+        f"UPDATE {DB_TABLE_PREFIX}service_requests SET assigned_provider_service_id=:service_id,status='ASSIGNED' WHERE id=:id"
+    ),{"service_id":provider_service_id,"id":request_id})
+    platform_audit(db,user,"SERVICE_REQUEST_ASSIGNED","service_request",request_id,str(body.get("reason","Service request assigned")),{"provider_service_id":provider_service_id})
+    db.commit()
+    return {"id":assignment_id,"service_request_id":request_id,"provider_service_id":provider_service_id,"status":"ASSIGNED"}
+
+@app.patch(f"{API}/platform/service-requests/{{request_id}}")
+def platform_update_service_request(request_id:str,body:dict[str,str],user:User=Depends(current_user),db:Session=Depends(get_db)):
+    require_platform_admin(db,user)
+    status_value=body.get("status")
+    allowed={"NEW","APPROVED","ASSIGNED","IN_PROGRESS","COMPLETED","CANCELLED","REJECTED"}
+    if status_value not in allowed:
+        raise HTTPException(422,"Invalid service request status")
+    result=db.execute(text(
+        f"UPDATE {DB_TABLE_PREFIX}service_requests SET status=:status,"
+        "completed_at=CASE WHEN :status='COMPLETED' THEN now() ELSE completed_at END WHERE id=:id"
+    ),{"status":status_value,"id":request_id})
+    if result.rowcount!=1:
+        raise HTTPException(404,"Service request not found")
+    platform_audit(db,user,"SERVICE_REQUEST_STATUS_CHANGED","service_request",request_id,str(body.get("reason","Service request status updated")),{"status":status_value})
+    db.commit()
+    return {"id":request_id,"status":status_value}
 
 @app.get(f"{API}/platform/customers")
 def platform_customers(search:str|None=None,status_filter:str|None=None,user:User=Depends(current_user),db:Session=Depends(get_db)):
@@ -805,6 +1853,65 @@ def platform_create_customer(body:CustomerCreate,user:User=Depends(current_user)
     db.add(invite);platform_audit(db,user,"CUSTOMER_CREATED","organization",org.id,body.reason,{"status":org.status,"manager_email":invite.email});db.commit()
     return {"customer":{"id":org.id,"name":org.name,"status":org.status},"invitation":{"id":invite.id,"email":invite.email,"expires_at":invite.expires_at.isoformat(),"delivery":"EMAIL_PROVIDER_NOT_CONFIGURED","development_token":raw if os.getenv("AEROVA_ENV","development")!="production" else None}}
 
+@app.post(f"{API}/platform/invitations",status_code=201)
+def platform_create_invitation(body:PlatformInvitationCreate,user:User=Depends(current_user),db:Session=Depends(get_db)):
+    require_platform_admin(db,user)
+    organization=db.get(Organization,body.organization_id)
+    if not organization or organization.status!="ACTIVE":
+        raise HTTPException(404,"Active customer organization not found")
+    if body.role=="CUSTOMER_MANAGER":
+        if body.site_id:
+            raise HTTPException(422,"Customer Manager invitations are assigned to a business, not an individual project")
+    else:
+        if not body.site_id:
+            raise HTTPException(422,"Site Manager and Water Driver invitations must be assigned to a project")
+        site=db.get(Site,body.site_id)
+        if not site or site.organization_id!=organization.id:
+            raise HTTPException(422,"Project must belong to the selected business")
+    email=body.email.lower()
+    if db.query(User.id).filter(func.lower(User.email)==email).first():
+        raise HTTPException(409,"An account already exists for this email. Use Manage access in People.")
+    pending_query=db.query(Invitation.id).filter(
+        Invitation.organization_id==organization.id,
+        func.lower(Invitation.email)==email,
+        Invitation.role==body.role,
+        Invitation.status=="PENDING",
+    )
+    pending_query=pending_query.filter(Invitation.site_id==body.site_id) if body.site_id else pending_query.filter(Invitation.site_id.is_(None))
+    if pending_query.first():
+        raise HTTPException(409,"A pending invitation already exists for this business and project")
+    raw=secrets.token_urlsafe(32)
+    invitation=Invitation(
+        organization_id=organization.id,
+        site_id=body.site_id,
+        email=email,
+        role=body.role,
+        token_hash=hashlib.sha256(raw.encode()).hexdigest(),
+        status="PENDING",
+        expires_at=now()+timedelta(days=7),
+        invited_by=user.id,
+    )
+    db.add(invitation)
+    db.flush()
+    platform_audit(db,user,"PERSON_INVITED","invitation",invitation.id,"Platform people invitation",{
+        "email":email,
+        "role":body.role,
+        "organization_id":organization.id,
+        "site_id":body.site_id,
+    })
+    db.commit()
+    return {
+        "id":invitation.id,
+        "email":email,
+        "role":body.role,
+        "organization_id":organization.id,
+        "organization_name":organization.name,
+        "site_id":body.site_id,
+        "expires_at":invitation.expires_at.isoformat(),
+        "delivery":"EMAIL_PROVIDER_NOT_CONFIGURED",
+        "development_token":raw if os.getenv("AEROVA_ENV","development")!="production" else None,
+    }
+
 @app.patch(f"{API}/platform/customers/{{organization_id}}")
 def platform_update_customer(organization_id:str,body:dict[str,Any],user:User=Depends(current_user),db:Session=Depends(get_db)):
     require_platform_admin(db,user);org=db.get(Organization,organization_id)
@@ -822,7 +1929,51 @@ def platform_projects(search:str|None=None,status_filter:str|None=None,user:User
     output=[]
     for s,o in q.order_by(Site.project_code).limit(1000).all():
         sm=db.query(User).join(SiteMembership,SiteMembership.user_id==User.id).filter(SiteMembership.site_id==s.id,SiteMembership.role=="SITE_MANAGER").first()
-        output.append({"id":s.id,"name":s.name,"customer":o.name,"location":s.address,"status":s.status,"site_manager":sm.full_name if sm else None,"start_date":s.start_date.isoformat() if s.start_date else None})
+        latest_reading=db.query(SensorReading).filter_by(site_id=s.id).order_by(desc(SensorReading.observed_at)).first()
+        active_interventions=db.query(Intervention).filter(
+            Intervention.site_id==s.id,
+            Intervention.status.in_(["ACTIVE","APPROVED","EXECUTING","IN_PROGRESS"]),
+        ).all()
+        output.append({
+            "id":s.id,
+            "organization_id":o.id,
+            "name":s.name,
+            "customer":o.name,
+            "location":s.address,
+            "status":s.status,
+            "site_manager":sm.full_name if sm else None,
+            "start_date":s.start_date.isoformat() if s.start_date else None,
+            "zones":db.query(Zone).filter_by(site_id=s.id).count(),
+            "sensors":db.query(Device).filter(
+                Device.site_id==s.id,
+                Device.device_type.ilike("%sensor%"),
+            ).count(),
+            "devices":db.query(Device).filter_by(site_id=s.id).count(),
+            "devices_seen_recently":db.query(Device).filter(
+                Device.site_id==s.id,
+                Device.last_seen_at>=now()-timedelta(seconds=60),
+            ).count(),
+            "readings":db.query(SensorReading).filter_by(site_id=s.id).count(),
+            "latest_reading_at":latest_reading.observed_at.isoformat() if latest_reading else None,
+            "latest_reading_source":latest_reading.source_type if latest_reading else None,
+            "active_alerts":db.query(Alert).filter(
+                Alert.site_id==s.id,
+                Alert.status.in_(["ACTIVE","ACKNOWLEDGED"]),
+            ).count(),
+            "active_interventions":len(active_interventions),
+            "control_modes":sorted({item.control_mode for item in active_interventions if item.control_mode}),
+            "equipment":db.execute(text(
+                f"SELECT COUNT(*) FROM {DB_TABLE_PREFIX}equipment WHERE site_id=:site_id"
+            ),{"site_id":s.id}).scalar() or 0,
+            "water_tasks":db.query(WaterTask).filter_by(site_id=s.id).count(),
+            "open_service_requests":db.execute(text(
+                f"SELECT COUNT(*) FROM {DB_TABLE_PREFIX}service_requests "
+                "WHERE site_id=:site_id AND UPPER(status) NOT IN ('COMPLETED','CANCELLED','REJECTED')"
+            ),{"site_id":s.id}).scalar() or 0,
+            "configured_thresholds":db.query(ZoneThreshold).join(
+                Zone,Zone.id==ZoneThreshold.zone_id
+            ).filter(Zone.site_id==s.id).count(),
+        })
     return output
 
 @app.post(f"{API}/platform/projects/{{site_id}}/read-only")
@@ -842,15 +1993,158 @@ def platform_users(search:str|None=None,user:User=Depends(current_user),db:Sessi
     for person in q.order_by(User.email).limit(1000).all():
         if person.role not in ("AEROVA_ADMIN","CUSTOMER_MANAGER","SITE_MANAGER","WATER_DRIVER"):
             continue
-        memberships=db.query(Membership,Organization).join(Organization,Organization.id==Membership.organization_id).filter(Membership.user_id==person.id).all()
-        customer_names={org.name for _,org in memberships}
-        if person.role=="SITE_MANAGER":
-            customer_names.update(name for (name,) in db.query(Organization.name).join(Site,Site.organization_id==Organization.id).join(SiteMembership,SiteMembership.site_id==Site.id).filter(SiteMembership.user_id==person.id,SiteMembership.role=="SITE_MANAGER",SiteMembership.status=="ACTIVE").all())
+        memberships=db.query(Membership,Organization).join(
+            Organization,Organization.id==Membership.organization_id
+        ).filter(
+            Membership.user_id==person.id,
+            Membership.status=="ACTIVE",
+            Organization.status=="ACTIVE",
+        ).all()
+        organizations={org.id:org.name for _,org in memberships}
+        projects=[]
+        if person.role=="CUSTOMER_MANAGER":
+            for membership,organization in memberships:
+                for site in db.query(Site).filter_by(organization_id=organization.id).order_by(Site.name).all():
+                    projects.append({
+                        "id":site.id,
+                        "name":site.name,
+                        "organization_id":organization.id,
+                        "organization_name":organization.name,
+                    })
+        elif person.role=="SITE_MANAGER":
+            rows=db.query(Site,Organization).join(
+                Organization,Organization.id==Site.organization_id
+            ).join(
+                SiteMembership,SiteMembership.site_id==Site.id
+            ).filter(
+                SiteMembership.user_id==person.id,
+                SiteMembership.role=="SITE_MANAGER",
+                SiteMembership.status=="ACTIVE",
+            ).order_by(Organization.name,Site.name).all()
+            projects=[{
+                "id":site.id,"name":site.name,
+                "organization_id":organization.id,
+                "organization_name":organization.name,
+            } for site,organization in rows]
+            organizations.update({organization.id:organization.name for _,organization in rows})
         elif person.role=="WATER_DRIVER":
-            customer_names.update(name for (name,) in db.query(Organization.name).join(Site,Site.organization_id==Organization.id).join(DriverSiteAssignment,DriverSiteAssignment.site_id==Site.id).filter(DriverSiteAssignment.driver_user_id==person.id,DriverSiteAssignment.is_active.is_(True)).all())
-        customer=", ".join(sorted(customer_names))
-        output.append({"id":person.id,"name":person.full_name,"email":person.email,"customer":customer,"role":person.role,"status":person.status,"last_login_at":person.last_login_at.isoformat() if person.last_login_at else None})
+            rows=db.query(Site,Organization).join(
+                Organization,Organization.id==Site.organization_id
+            ).join(
+                DriverSiteAssignment,DriverSiteAssignment.site_id==Site.id
+            ).filter(
+                DriverSiteAssignment.driver_user_id==person.id,
+                DriverSiteAssignment.is_active.is_(True),
+            ).order_by(Organization.name,Site.name).all()
+            projects=[{
+                "id":site.id,"name":site.name,
+                "organization_id":organization.id,
+                "organization_name":organization.name,
+            } for site,organization in rows]
+            organizations.update({organization.id:organization.name for _,organization in rows})
+        output.append({
+            "id":person.id,
+            "name":person.full_name,
+            "email":person.email,
+            "customer":", ".join(sorted(organizations.values())),
+            "organizations":[{"id":organization_id,"name":name} for organization_id,name in sorted(organizations.items(),key=lambda item:item[1].lower())],
+            "projects":projects,
+            "role":person.role,
+            "status":person.status,
+            "last_login_at":person.last_login_at.isoformat() if person.last_login_at else None,
+        })
     return output
+
+@app.patch(f"{API}/platform/users/{{user_id}}/assignments")
+def platform_update_user_assignments(user_id:str,body:PlatformUserAssignmentUpdate,user:User=Depends(current_user),db:Session=Depends(get_db)):
+    require_platform_admin(db,user)
+    target=db.get(User,user_id)
+    if not target:
+        raise HTTPException(404,"User not found")
+    if target.role not in ("CUSTOMER_MANAGER","SITE_MANAGER","WATER_DRIVER"):
+        raise HTTPException(422,"Only customer and project roles can be assigned to a business")
+    organization=db.get(Organization,body.organization_id)
+    if not organization or organization.status!="ACTIVE":
+        raise HTTPException(404,"Active customer organization not found")
+    site_ids=list(dict.fromkeys(body.site_ids))
+    if target.role=="CUSTOMER_MANAGER" and site_ids:
+        raise HTTPException(422,"Customer Managers are assigned to all projects in a business")
+    if target.role in ("SITE_MANAGER","WATER_DRIVER") and not site_ids:
+        raise HTTPException(422,"Select at least one project for this role")
+    sites=db.query(Site).filter(
+        Site.organization_id==organization.id,
+        Site.id.in_(site_ids),
+    ).all() if site_ids else []
+    if len(sites)!=len(site_ids):
+        raise HTTPException(422,"Every selected project must belong to the selected business")
+    membership=db.query(Membership).filter_by(
+        organization_id=organization.id,
+        user_id=target.id,
+    ).first()
+    if membership:
+        membership.role=target.role
+        membership.status="ACTIVE"
+    else:
+        db.add(Membership(
+            organization_id=organization.id,
+            user_id=target.id,
+            role=target.role,
+            status="ACTIVE",
+        ))
+    selected=set(site_ids)
+    if target.role=="SITE_MANAGER":
+        assignments=db.query(SiteMembership).join(
+            Site,Site.id==SiteMembership.site_id
+        ).filter(
+            Site.organization_id==organization.id,
+            SiteMembership.user_id==target.id,
+        ).all()
+        existing_by_site={assignment.site_id:assignment for assignment in assignments}
+        for assignment in assignments:
+            assignment.role="SITE_MANAGER"
+            assignment.status="ACTIVE" if assignment.site_id in selected else "INACTIVE"
+        for site_id in site_ids:
+            if site_id not in existing_by_site:
+                db.add(SiteMembership(
+                    site_id=site_id,
+                    user_id=target.id,
+                    role="SITE_MANAGER",
+                    status="ACTIVE",
+                ))
+    elif target.role=="WATER_DRIVER":
+        profile=db.query(DriverProfile).filter_by(user_id=target.id).first()
+        if not profile:
+            db.add(DriverProfile(user_id=target.id,availability="INACTIVE"))
+        assignments=db.query(DriverSiteAssignment).join(
+            Site,Site.id==DriverSiteAssignment.site_id
+        ).filter(
+            Site.organization_id==organization.id,
+            DriverSiteAssignment.driver_user_id==target.id,
+        ).all()
+        existing_by_site={assignment.site_id:assignment for assignment in assignments}
+        for assignment in assignments:
+            assignment.is_active=assignment.site_id in selected
+        for site_id in site_ids:
+            if site_id not in existing_by_site:
+                db.add(DriverSiteAssignment(
+                    site_id=site_id,
+                    driver_user_id=target.id,
+                    assigned_by=user.id,
+                    is_active=True,
+                ))
+    platform_audit(db,user,"PERSON_ASSIGNMENTS_UPDATED","user",target.id,"Platform people assignments updated",{
+        "organization_id":organization.id,
+        "role":target.role,
+        "site_ids":site_ids,
+    })
+    db.commit()
+    return {
+        "user_id":target.id,
+        "organization_id":organization.id,
+        "organization_name":organization.name,
+        "role":target.role,
+        "site_ids":site_ids,
+    }
 
 @app.post(f"{API}/platform/users/{{user_id}}/status")
 def platform_user_status(user_id:str,body:dict[str,str],user:User=Depends(current_user),db:Session=Depends(get_db)):
@@ -864,7 +2158,45 @@ def platform_user_status(user_id:str,body:dict[str,str],user:User=Depends(curren
 def platform_health(user:User=Depends(current_user),db:Session=Depends(get_db)):
     require_platform_admin(db,user)
     total=db.query(Device).filter_by(enabled=True).count();connected=db.query(Device).filter(Device.enabled==True,Device.last_seen_at>=now()-timedelta(seconds=60)).count()
-    return {"database":"connected","api":"operational","total_devices":total,"connected_devices":connected,"offline_devices":total-connected,"telemetry_last_minute":db.query(TelemetryEvent).filter(TelemetryEvent.received_at>=now()-timedelta(minutes=1)).count(),"background_jobs":"not configured","system_availability":"not configured","platform_errors":"not configured"}
+    fresh_events=db.query(TelemetryEvent).filter(
+        TelemetryEvent.received_at>=now()-timedelta(minutes=5)
+    ).count()
+    fresh_readings=db.query(SensorReading).filter(
+        SensorReading.observed_at>=now()-timedelta(minutes=5)
+    ).count()
+    services=db.execute(text(
+        f"SELECT service_code,service_name,status,latency_ms,checked_at,details "
+        f"FROM {DB_TABLE_PREFIX}platform_service_health ORDER BY checked_at DESC"
+    )).mappings().all()
+    platform_events=db.execute(text(
+        f"SELECT id,severity,event_type,title,message,affected_service,status,occurred_at "
+        f"FROM {DB_TABLE_PREFIX}platform_events ORDER BY occurred_at DESC LIMIT 50"
+    )).mappings().all()
+    latest_reading=db.query(SensorReading).order_by(
+        desc(SensorReading.observed_at)
+    ).first()
+    return {
+        "database":"connected",
+        "api":"operational",
+        "total_devices":total,
+        "connected_devices":connected,
+        "offline_devices":total-connected,
+        "telemetry_last_minute":fresh_events+fresh_readings,
+        "latest_reading_at":latest_reading.observed_at.isoformat() if latest_reading else None,
+        "latest_reading_source":latest_reading.source_type if latest_reading else None,
+        "latest_reading_quality":latest_reading.quality if latest_reading else None,
+        "services":[{
+            **dict(service),
+            "checked_at":service["checked_at"].isoformat() if service["checked_at"] else None,
+        } for service in services],
+        "platform_events":[{
+            **dict(event),
+            "occurred_at":event["occurred_at"].isoformat() if event["occurred_at"] else None,
+        } for event in platform_events],
+        "background_jobs":"not configured",
+        "system_availability":"not configured",
+        "platform_errors":"not configured",
+    }
 
 @app.get(f"{API}/organizations/{{organization_id}}/summary")
 def organization_summary(organization_id:str,user:User=Depends(current_user),db:Session=Depends(get_db)):
@@ -877,6 +2209,103 @@ def organization_summary(organization_id:str,user:User=Depends(current_user),db:
     active_drivers=db.query(func.count(func.distinct(DriverProfile.user_id))).join(DriverSiteAssignment,DriverSiteAssignment.driver_user_id==DriverProfile.user_id).join(Site,Site.id==DriverSiteAssignment.site_id).filter(Site.organization_id==organization_id,DriverSiteAssignment.is_active.is_(True),DriverProfile.availability=="ACTIVE").scalar()
     return {"projects":len(ids),"active_projects":sum(s.status=="ACTIVE" for s in sites),"critical_projects":db.query(Alert.site_id).filter(Alert.site_id.in_(ids),Alert.status=="ACTIVE",Alert.severity=="CRITICAL").distinct().count() if ids else 0,"site_managers":site_managers or 0,"water_drivers":water_drivers or 0,"active_drivers":active_drivers or 0,"active_interventions":db.query(Intervention).filter(Intervention.site_id.in_(ids),Intervention.status.in_(["ACTIVE","APPROVED","EXECUTING"])).count() if ids else 0,"water_usage_today":water_usage,"water_usage_source":"water_resource_events"}
 
+@app.get(f"{API}/sites/{{site_id}}/team")
+def site_team(site_id:str,user:User=Depends(current_user),db:Session=Depends(get_db)):
+    site=site_for_user(db,user,site_id)
+    memberships=db.query(SiteMembership,User).join(User,User.id==SiteMembership.user_id).filter(
+        SiteMembership.site_id==site.id,
+        SiteMembership.role=="SITE_MANAGER",
+        SiteMembership.status=="ACTIVE",
+    ).order_by(User.full_name).all()
+    zone_rows=db.execute(text(
+        f"SELECT assignment.manager_user_id,assignment.zone_id,zone.zone_code,zone.name AS zone_name,"
+        f"assignment.responsibility FROM {DB_TABLE_PREFIX}site_manager_zone_assignments assignment "
+        f"JOIN {DB_TABLE_PREFIX}zones zone ON zone.id=assignment.zone_id "
+        "WHERE assignment.site_id=:site_id ORDER BY zone.zone_code"
+    ),{"site_id":site.id}).mappings().all()
+    zones_by_manager={}
+    for row in zone_rows:
+        zones_by_manager.setdefault(row["manager_user_id"],[]).append({
+            "zone_id":row["zone_id"],"zone_code":row["zone_code"],
+            "zone_name":row["zone_name"],"responsibility":row["responsibility"],
+        })
+    managers=[{
+        "user_id":person.id,"full_name":person.full_name,"email":person.email,
+        "phone":person.phone,"responsibility":membership.responsibility,
+        "zones":zones_by_manager.get(person.id,[]),
+    } for membership,person in memberships]
+    driver_rows=db.query(DriverSiteAssignment,User,DriverProfile).join(
+        User,User.id==DriverSiteAssignment.driver_user_id
+    ).outerjoin(DriverProfile,DriverProfile.user_id==User.id).filter(
+        DriverSiteAssignment.site_id==site.id,DriverSiteAssignment.is_active.is_(True)
+    ).order_by(User.full_name).all()
+    drivers=[{
+        "user_id":person.id,"full_name":person.full_name,"email":person.email,
+        "phone":person.phone,"availability":profile.availability if profile else "INACTIVE",
+        "vehicle_number":profile.vehicle_number if profile else None,
+        "tanker_capacity_litres":profile.tanker_capacity_litres if profile else None,
+        "assigned_at":assignment.assigned_at.isoformat() if assignment.assigned_at else None,
+    } for assignment,person,profile in driver_rows]
+    reports=db.query(Report).filter_by(site_id=site.id).order_by(desc(Report.created_at)).limit(100).all()
+    return {
+        "site_id":site.id,
+        "managers":managers,
+        "drivers":drivers,
+        "reports":[{
+            "id":report.id,"report_type":report.report_type,"status":report.status,
+            "period_start":report.period_start.isoformat() if report.period_start else None,
+            "period_end":report.period_end.isoformat() if report.period_end else None,
+            "created_at":report.created_at.isoformat() if report.created_at else None,
+            "source_coverage":report.source_coverage,
+        } for report in reports],
+    }
+
+@app.get(f"{API}/sites/{{site_id}}/operations")
+def site_operations(site_id:str,user:User=Depends(current_user),db:Session=Depends(get_db)):
+    site=site_for_user(db,user,site_id)
+    tasks=db.query(WaterTask).filter_by(site_id=site.id).order_by(desc(WaterTask.created_at)).limit(300).all()
+    resources=db.query(ResourceMeasurement).filter_by(site_id=site.id).order_by(
+        desc(ResourceMeasurement.occurred_at)
+    ).limit(500).all()
+    interventions=db.query(Intervention).filter_by(site_id=site.id).order_by(
+        desc(Intervention.created_at)
+    ).limit(300).all()
+    equipment=db.execute(text(
+        f"SELECT id,zone_id,equipment_code,name,equipment_type,status,source_type,last_updated_at "
+        f"FROM {DB_TABLE_PREFIX}equipment WHERE site_id=:site_id ORDER BY name"
+    ),{"site_id":site.id}).mappings().all()
+    zone_names={
+        zone.id:zone.name
+        for zone in db.query(Zone).filter_by(site_id=site.id).all()
+    }
+    task_codes={task.id:task.task_code for task in tasks}
+    return {
+        "tasks":[water_task_json(db,task) for task in tasks],
+        "resources":[{
+            "id":item.id,"zone_id":item.zone_id,"event_type":item.event_type,
+            "zone_name":zone_names.get(item.zone_id),
+            "quantity_litres":item.quantity_litres,"water_source_id":item.water_source_id,
+            "verification_source":item.verification_source,
+            "occurred_at":item.occurred_at.isoformat() if item.occurred_at else None,
+            "task_id":item.task_id,"task_code":task_codes.get(item.task_id),"notes":item.notes,
+        } for item in resources],
+        "interventions":[{
+            "id":item.id,"zone_id":item.zone_id,"zone_name":zone_names.get(item.zone_id),
+            "intervention_type":item.intervention_type,
+            "title":item.title,"reason":item.reason,"status":item.status,
+            "water_target_litres":item.water_target_litres,"water_used_litres":item.water_used_litres,
+            "control_mode":item.control_mode,"equipment_id":item.equipment_id,
+            "outcome":item.outcome,"outcome_notes":item.outcome_notes,
+            "created_at":item.created_at.isoformat() if item.created_at else None,
+            "started_at":item.started_at.isoformat() if item.started_at else None,
+            "completed_at":item.completed_at.isoformat() if item.completed_at else None,
+        } for item in interventions],
+        "equipment":[{
+            **dict(row),
+            "zone_name":zone_names.get(row["zone_id"]),
+        } for row in equipment],
+    }
+
 @app.post(f"{API}/sites/{{site_id}}/water-tasks",status_code=201)
 def create_water_task(site_id:str,body:WaterTaskCreate,user:User=Depends(current_user),db:Session=Depends(get_db)):
     site=site_for_user(db,user,site_id);require_role(membership_for(db,user,site.organization_id),ROLES_OPERATOR)
@@ -886,7 +2315,7 @@ def create_water_task(site_id:str,body:WaterTaskCreate,user:User=Depends(current
 
 def water_task_json(db,task,driver_view=False):
     site=db.get(Site,task.site_id);zone=db.get(Zone,task.zone_id) if task.zone_id else None
-    result={"id":task.id,"task_code":task.task_code,"status":task.status,"title":task.title,"instruction":task.instruction,"site_name":site.name if site else None,"destination_lat":task.destination_lat,"destination_lon":task.destination_lon,"zone_name":zone.name if zone else None,"zone_id":task.zone_id,"priority":task.priority,"requested_litres":task.requested_litres,"driver_reported_litres":task.driver_reported_litres,"created_at":task.created_at.isoformat(),"accepted_at":task.accepted_at.isoformat() if task.accepted_at else None,"arrived_at":task.arrived_at.isoformat() if task.arrived_at else None,"started_at":task.started_at.isoformat() if task.started_at else None,"completed_at":task.completed_at.isoformat() if task.completed_at else None,"accepted_by":task.accepted_by}
+    result={"id":task.id,"task_code":task.task_code,"status":task.status,"title":task.title,"instruction":task.instruction,"site_name":site.name if site else None,"destination_lat":task.destination_lat,"destination_lon":task.destination_lon,"zone_name":zone.name if zone else None,"zone_id":task.zone_id,"priority":task.priority,"requested_litres":task.requested_litres,"driver_reported_litres":task.driver_reported_litres,"sensor_verified_litres":task.sensor_verified_litres,"created_at":task.created_at.isoformat(),"accepted_at":task.accepted_at.isoformat() if task.accepted_at else None,"arrived_at":task.arrived_at.isoformat() if task.arrived_at else None,"started_at":task.started_at.isoformat() if task.started_at else None,"completed_at":task.completed_at.isoformat() if task.completed_at else None,"accepted_by":task.accepted_by}
     if not driver_view:result["events"]=[{"event_type":e.event_type,"created_at":e.created_at.isoformat(),"actor_id":e.actor_id,"details":e.details} for e in db.query(WaterTaskEvent).filter_by(task_id=task.id).order_by(WaterTaskEvent.created_at).all()]
     else:result.pop("accepted_by",None)
     return result
