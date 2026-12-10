@@ -1704,22 +1704,26 @@ def get_3d_scene_data(site_id: str, user: User = Depends(current_user), db: Sess
         SiteMedia.media_type.in_(["PHOTO", "PANORAMA", "DRONE_IMAGE"])
     ).order_by(desc(SiteMedia.created_at)).all()
     photos_by_zone = {}
+    aerial_photos = []
     for m in media_rows:
+        item = {
+            "id": m.id,
+            "zone_id": m.zone_id,
+            "media_type": m.media_type,
+            "title": m.title or m.file_name,
+            "description": m.description,
+            "file_name": m.file_name,
+            "mime_type": m.mime_type,
+            "camera_metadata": m.camera_metadata or {},
+            "uploaded_by": m.uploaded_by,
+            "captured_at": m.captured_at.isoformat() if m.captured_at else None,
+            "created_at": m.created_at.isoformat() if m.created_at else None,
+            "download_url": f"{API}/site-media/{m.id}",
+        }
         if m.zone_id:
-            photos_by_zone.setdefault(m.zone_id, []).append({
-                "id": m.id,
-                "zone_id": m.zone_id,
-                "media_type": m.media_type,
-                "title": m.title or m.file_name,
-                "description": m.description,
-                "file_name": m.file_name,
-                "mime_type": m.mime_type,
-                "camera_metadata": m.camera_metadata or {},
-                "uploaded_by": m.uploaded_by,
-                "captured_at": m.captured_at.isoformat() if m.captured_at else None,
-                "created_at": m.created_at.isoformat() if m.created_at else None,
-                "download_url": f"{API}/site-media/{m.id}",
-            })
+            photos_by_zone.setdefault(m.zone_id, []).append(item)
+        else:
+            aerial_photos.append(item)
     versions = db.query(ReconstructionVersion).filter_by(site_id=site.id).order_by(ReconstructionVersion.zone_id, desc(ReconstructionVersion.version)).all()
     published_by_zone = {}
     for v in versions:
@@ -1762,10 +1766,13 @@ def get_3d_scene_data(site_id: str, user: User = Depends(current_user), db: Sess
         fresh = bool(d.last_seen_at and d.last_seen_at >= now() - timedelta(seconds=60))
         meta = dict(d.metadata or {}); meta.pop("_credential_hash", None)
         latest_ev = db.query(TelemetryEvent).filter_by(device_id=d.id).order_by(desc(TelemetryEvent.received_at)).first()
-        latest_metrics = latest_ev.metrics if latest_ev else None
+        latest_metrics = dict(latest_ev.metrics or {}) if latest_ev else {}
+        if latest_ev and latest_ev.states:
+            latest_metrics.update(latest_ev.states)
         if not latest_metrics:
             r_rows = reading_events(db, site.id, device_id=d.id, limit=1)
-            latest_metrics = r_rows[-1].metrics if r_rows else None
+            if r_rows:
+                latest_metrics = {**(r_rows[-1].metrics or {}), **(r_rows[-1].states or {})}
         devices_payload.append({
             "id": d.id,
             "device_uid": d.device_uid,
@@ -1791,6 +1798,7 @@ def get_3d_scene_data(site_id: str, user: User = Depends(current_user), db: Sess
             "georeference": primary_layout.georeference or {},
             "preview_url": f"{API}/assets/{primary_layout.id}",
         } if primary_layout else None,
+        "aerial_photos": aerial_photos,
         "zones": zone_payloads,
         "devices": devices_payload,
     }

@@ -46,6 +46,7 @@ export default function SiteViewer({ site, zones, overview, token, user, refresh
   });
   const [selectedZone, setSelectedZone] = useState('ALL');
   const [selectedDeviceId, setSelectedDeviceId] = useState(null);
+  const [hoveredDevice, setHoveredDevice] = useState(null);
   const [versionChoice, setVersionChoice] = useState({});
   const [comparisonChoice, setComparisonChoice] = useState({});
   const [comparison, setComparison] = useState(null);
@@ -165,6 +166,30 @@ export default function SiteViewer({ site, zones, overview, token, user, refresh
     || selectedZoneOverview?.latest?.metrics?.activity_type
     || 'No activity data';
 
+  function formatPrimaryReading(device) {
+    const m = device?.latest_metrics || {};
+    const entries = [
+      ['pm25_ug_m3', 'PM2.5', 'µg/m³'],
+      ['pm10_ug_m3', 'PM10', 'µg/m³'],
+      ['temperature_c', 'Temperature', '°C'],
+      ['humidity_pct', 'Humidity', '%'],
+      ['wind_speed_kmh', 'Wind speed', 'km/h'],
+      ['soil_moisture_pct', 'Soil moisture', '%'],
+      ['gas_ppm', 'Gas', 'ppm'],
+      ['gas_raw_pct', 'Gas', '%'],
+      ['tank_level_pct', 'Tank level', '%'],
+      ['water_flow_lpm', 'Water flow', 'L/min'],
+      ['vibration_g', 'Vibration', 'g'],
+      ['noise_db', 'Noise', 'dB'],
+    ];
+    for (const [key, label, unit] of entries) {
+      if (m[key] != null) return `${label}: ${m[key]} ${unit}`;
+    }
+    const firstKey = Object.keys(m)[0];
+    if (firstKey) return `${firstKey.replaceAll('_', ' ')}: ${String(m[firstKey])}`;
+    return 'No live reading';
+  }
+
   function chooseZone(zoneId) {
     setSelectedZone(zoneId);
     setSelectedDeviceId(null);
@@ -232,25 +257,62 @@ export default function SiteViewer({ site, zones, overview, token, user, refresh
         ) : error ? (
           <div className="site-viewer-empty capture-error" role="alert">{error}</div>
         ) : hasScene ? (
-          <Suspense fallback={<div className="site-viewer-empty">Loading 3D rendering engine…</div>}>
-            <ThreeScene
-              layout={layout}
-              zones={sceneZones}
-              devices={sceneDevices}
-              versions={latestVersions}
-              boundaries={displayBoundaries}
-              token={token}
-              selectedZone={selectedZone}
-              selectedDeviceId={selectedDeviceId}
-              cameraMode={cameraMode}
-              onSelectZone={zid => chooseZone(zid)}
-              onSelectDevice={did => {
-                setSelectedDeviceId(did);
-                const dev = sceneDevices.find(d => d.id === did);
-                if (dev?.zone_id) setSelectedZone(dev.zone_id);
-              }}
-            />
-          </Suspense>
+          <div style={{ position: 'relative' }}>
+            <Suspense fallback={<div className="site-viewer-empty">Loading 3D rendering engine…</div>}>
+              <ThreeScene
+                layout={layout}
+                aerialPhotos={scenePayload?.aerial_photos || EMPTY_LIST}
+                zones={sceneZones}
+                devices={sceneDevices}
+                versions={latestVersions}
+                boundaries={displayBoundaries}
+                token={token}
+                selectedZone={selectedZone}
+                selectedDeviceId={selectedDeviceId}
+                cameraMode={cameraMode}
+                onSelectZone={zid => chooseZone(zid)}
+                onSelectDevice={did => {
+                  setSelectedDeviceId(did);
+                  const dev = sceneDevices.find(d => d.id === did);
+                  if (dev?.zone_id) setSelectedZone(dev.zone_id);
+                }}
+                onHoverDevice={setHoveredDevice}
+              />
+            </Suspense>
+            {hoveredDevice?.device && (
+              <div
+                role="tooltip"
+                style={{
+                  position: 'absolute',
+                  left: Math.max(12, hoveredDevice.x + 14),
+                  top: Math.max(12, hoveredDevice.y - 14),
+                  zIndex: 20,
+                  pointerEvents: 'none',
+                  minWidth: 210,
+                  maxWidth: 280,
+                  padding: '10px 12px',
+                  borderRadius: 8,
+                  background: '#173d39f2',
+                  color: '#fff',
+                  boxShadow: '0 8px 24px rgba(0,0,0,0.22)',
+                  fontSize: 12,
+                  lineHeight: 1.45,
+                }}
+              >
+                <div style={{ fontWeight: 800, fontSize: 13 }}>{hoveredDevice.device.name}</div>
+                <div style={{ color: '#b7d6c8', fontSize: 11, marginBottom: 4 }}>
+                  {hoveredDevice.device.device_type} · {hoveredDevice.device.device_uid}
+                </div>
+                <div>
+                  Zone: <b>{zones.find(z => z.id === hoveredDevice.device.zone_id)?.zone_code || 'Unassigned'}</b>
+                  {zones.find(z => z.id === hoveredDevice.device.zone_id)?.name ? ` – ${zones.find(z => z.id === hoveredDevice.device.zone_id).name}` : ''}
+                </div>
+                <div>
+                  Live Reading: <b>{formatPrimaryReading(hoveredDevice.device)}</b>
+                </div>
+              </div>
+            )}
+          </div>
         ) : (
           <div className="site-viewer-empty">
             <b>Site drawing and zone photos required for 3D site reconstruction</b>

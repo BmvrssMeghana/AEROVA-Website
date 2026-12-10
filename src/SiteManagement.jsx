@@ -782,7 +782,7 @@ function ZonesSubtab({ site, zones, devices, token, canEdit, onChanged }) {
 
 /* ==================== C. PHOTO UPDATES ==================== */
 function PhotoUpdatesSubtab({ site, zones, token, user, onChanged }) {
-  const [zoneId, setZoneId] = useState(zones[0]?.id || '');
+  const [zoneId, setZoneId] = useState('__ENTIRE_SITE__');
   const [captureDate, setCaptureDate] = useState(TODAY);
   const [azimuthDeg, setAzimuthDeg] = useState('0');
   const [note, setNote] = useState('');
@@ -820,24 +820,26 @@ function PhotoUpdatesSubtab({ site, zones, token, user, onChanged }) {
     setErr('');
     setMsg('');
     if (!zoneId) {
-      setErr('Select a construction zone for these photographs.');
+      setErr('Select Entire Site (Aerial View) or a construction zone.');
       return;
     }
     if (!files.length) {
-      setErr('Select 2–3 real ground-level construction photographs (JPG, JPEG, PNG).');
+      setErr('Select real construction photographs (JPG, JPEG, PNG).');
       return;
     }
     setUploading(true);
     try {
+      const isEntireSite = zoneId === '__ENTIRE_SITE__';
       for (let i = 0; i < files.length; i++) {
         const fd = new FormData();
         fd.append('file', files[i]);
-        fd.append('zone_id', zoneId);
-        fd.append('media_type', 'PHOTO');
+        if (!isEntireSite) fd.append('zone_id', zoneId);
+        fd.append('media_type', isEntireSite ? 'DRONE_IMAGE' : 'PHOTO');
+        if (isEntireSite) fd.append('title', `Entire Site Aerial · ${files[i].name}`);
         fd.append('captured_at', new Date(`${captureDate}T00:00:00`).toISOString());
         if (note.trim()) fd.append('description', note.trim());
         const stepAzimuth = (Number(azimuthDeg) + i * 110) % 360;
-        fd.append('camera_metadata', JSON.stringify({ azimuth_deg: stepAzimuth, view_order: i + 1 }));
+        fd.append('camera_metadata', JSON.stringify({ azimuth_deg: stepAzimuth, view_order: i + 1, scope: isEntireSite ? 'ENTIRE_SITE' : 'ZONE' }));
         const res = await fetch(`${API}/api/v1/sites/${site.id}/media`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${token}` },
@@ -881,9 +883,9 @@ function PhotoUpdatesSubtab({ site, zones, token, user, onChanged }) {
       <SubPanel title="Upload Zone-Wise Ground Photographs" kicker="CUSTOMER MANAGER & SITE MANAGER · 2–3 REAL SITE PHOTOS PER ZONE">
         <form className="capture-form" onSubmit={uploadPhotos}>
           <label>
-            <span>Construction Zone (Required)</span>
+            <span>Target Scope / Construction Zone</span>
             <select value={zoneId} onChange={e => setZoneId(e.target.value)} required>
-              <option value="">Select zone…</option>
+              <option value="__ENTIRE_SITE__">Entire Site — Aerial View ({media.filter(m => !m.zone_id).length} photo{media.filter(m => !m.zone_id).length === 1 ? '' : 's'})</option>
               {zones.map(z => {
                 const count = media.filter(m => m.zone_id === z.id).length;
                 return <option key={z.id} value={z.id}>{z.zone_code} · {z.name} ({count} photo{count === 1 ? '' : 's'})</option>;
@@ -924,6 +926,39 @@ function PhotoUpdatesSubtab({ site, zones, token, user, onChanged }) {
             <Camera size={15} /> {uploading ? 'Uploading…' : 'Upload zone photographs'}
           </button>
         </form>
+      </SubPanel>
+
+      {/* Entire Site Aerial View gallery */}
+      <SubPanel
+        title="Entire Site — Aerial View"
+        kicker={`${media.filter(m => !m.zone_id).length} aerial photo(s) · Used as master 3D site texture`}
+      >
+        {media.filter(m => !m.zone_id).length ? (
+          <div className="zone-photo-grid">
+            {media.filter(m => !m.zone_id).map(item => {
+              const canManage = user?.role === 'CUSTOMER_MANAGER' || !item.uploaded_by || item.uploaded_by === user?.id;
+              return (
+                <article key={item.id} className="photo-mgmt-card">
+                  <div className="photo-mgmt-thumb-wrap" onClick={() => setPreviewPhoto(item)}>
+                    <AuthImage url={item.download_url} token={token} alt={item.title || item.file_name} className="photo-mgmt-thumb" />
+                  </div>
+                  <div className="photo-mgmt-meta">
+                    <b>{item.title || item.file_name}</b>
+                    <small>{item.captured_at ? new Date(item.captured_at).toLocaleDateString() : 'Date unrecorded'}</small>
+                    {item.description && <small>{item.description}</small>}
+                  </div>
+                  {canManage && (
+                    <button type="button" className="role-link" style={{ color: '#b64331', padding: '6px 0' }} onClick={() => deletePhoto(item)}>
+                      <Trash2 size={14} /> Remove
+                    </button>
+                  )}
+                </article>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="role-empty">No entire-site aerial photograph uploaded yet. Select &quot;Entire Site — Aerial View&quot; above to upload one.</div>
+        )}
       </SubPanel>
 
       {/* Zone-grouped real photo galleries */}
