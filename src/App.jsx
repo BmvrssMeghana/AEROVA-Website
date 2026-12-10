@@ -11,10 +11,10 @@ import './App.css';
 import './stitch-landing.css';
 import { AdminConsole, CustomerConsole, DriverApp, InvitationActivation, SiteWaterOperations } from './RoleDashboards.jsx';
 import SiteViewer from './SiteViewer.jsx';
+import SiteManagement from './SiteManagement.jsx';
 
 const API = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://localhost:8000' : '');
 const EMPTY_LIST = [];
-const TODAY = new Date().toISOString().slice(0, 10);
 
 const SITE_MANAGER_NAV = [
   ['overview', 'Overview', Gauge],
@@ -766,6 +766,7 @@ export default function App() {
   const [siteZones, setSiteZones] = useState([]);
   const [siteDevices, setSiteDevices] = useState([]);
   const [siteConfigId, setSiteConfigId] = useState('');
+  const [configVersion, setConfigVersion] = useState(0);
   const [workspaceError, setWorkspaceError] = useState('');
   const [selectedZone, setSelectedZone] = useState(null);
   const [onboardStep, setOnboardStep] = useState(0);
@@ -866,7 +867,7 @@ export default function App() {
         if (!ctrl.signal.aborted) setWorkspaceError(error.message || 'Unable to load site configuration');
       });
     return () => ctrl.abort();
-  }, [token, site?.id, route, user?.role]);
+  }, [token, site?.id, route, user?.role, configVersion]);
 
   const activeSiteZones = siteConfigId === site?.id ? siteZones : EMPTY_LIST;
   const activeSiteDevices = siteConfigId === site?.id ? siteDevices : EMPTY_LIST;
@@ -879,6 +880,10 @@ export default function App() {
         zone_code: zone.zone_code,
         name: zone.name,
         type: zone.zone_type,
+        zone_type: zone.zone_type,
+        description: zone.description,
+        area_sq_m: zone.area_sq_m,
+        boundary_geojson: zone.boundary_geojson,
         risk: current?.risk?.level?.toLowerCase() || 'unknown',
         pm10: current?.latest?.metrics?.pm10_ug_m3 ?? null,
         pm25: current?.latest?.metrics?.pm25_ug_m3 ?? null,
@@ -1146,25 +1151,6 @@ export default function App() {
     }
   }
 
-  async function saveDevice(deviceId, changes) {
-    try {
-      const response = await fetch(`${API}/api/v1/devices/${deviceId}`, {
-        method: 'PATCH',
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify(changes)
-      });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.detail || 'Unable to save device changes');
-      setSiteDevices(current => current.map(device => device.id === deviceId ? { ...device, ...result } : device));
-      setWorkspaceError('');
-      setNotice('Device details saved.');
-      return true;
-    } catch (error) {
-      setWorkspaceError(error.message || 'Unable to save device changes');
-      return false;
-    }
-  }
-
   if (route === 'loading') return <div className="invite-activation"><b>Loading your AEROVA workspace…</b></div>;
   if (route === 'public') return <PublicSite go={go} />;
   if (route === 'login' || route === 'signup') return <AuthPage mode={route} go={go} onAuth={authDone} />;
@@ -1288,6 +1274,8 @@ export default function App() {
                         const next = sites.find(s => s.id === h.site_id);
                         if (next) selectSite(next);
                         if (h.target === 'alerts') setAlertsOpen(true);
+                        else if (['interventions', 'resources'].includes(h.target)) setActive('operations');
+                        else if (h.target === 'reports') setActive('overview');
                         else if (SITE_MANAGER_NAV.some(x => x[0] === h.target)) setActive(h.target);
                         setQuery('');
                         setHits([]);
@@ -1435,6 +1423,16 @@ export default function App() {
 
           {active === 'map' && (
             <>
+              <Panel title="Integrated 3D site visualisation" kicker={site?.name || 'PROJECT ASSETS'}>
+                <SiteViewer
+                  site={site}
+                  zones={dashboardZones}
+                  overview={currentOverview}
+                  token={token}
+                  user={user}
+                  refreshKey={configVersion}
+                />
+              </Panel>
               <MapPage
                 selected={selectedDashboardZone}
                 setSelected={setSelectedZone}
@@ -1442,10 +1440,6 @@ export default function App() {
                 site={site}
                 source={currentOverview?.source || 'NO DATA'}
               />
-              <Panel title="Integrated 3D site visualisation" kicker={site?.name || 'PROJECT ASSETS'}>
-                <SiteViewer site={site} zones={dashboardZones} overview={currentOverview} token={token} user={user} />
-              </Panel>
-              <PhotoUpdates site={site} zones={dashboardZones} token={token} />
             </>
           )}
 
@@ -1475,12 +1469,18 @@ export default function App() {
           )}
 
           {active === 'management' && (
-            <Management
+            <SiteManagement
               site={site}
               zones={dashboardZones}
               devices={activeSiteDevices}
               token={token}
-              saveDevice={saveDevice}
+              user={user}
+              onSiteUpdated={updated => {
+                setSite(updated);
+                setSites(curr => curr.map(s => (s.id === updated.id ? updated : s)));
+                setConfigVersion(v => v + 1);
+              }}
+              onSiteDataChanged={() => setConfigVersion(v => v + 1)}
             />
           )}
         </div>
@@ -2210,488 +2210,6 @@ function Reports({ generate, token, site }) {
           </div>
         )) : <div className="role-empty">No reports have been generated for this project.</div>}
       </Panel>
-    </>
-  );
-}
-
-function PhotoUpdates({ site, zones, token }) {
-  const [zoneId, setZoneId] = useState('');
-  const [captureDate, setCaptureDate] = useState(TODAY);
-  const [photos, setPhotos] = useState([]);
-  const [videos, setVideos] = useState([]);
-  const [sessions, setSessions] = useState([]);
-  const [media, setMedia] = useState([]);
-  const [progress, setProgress] = useState(0);
-  const [uploading, setUploading] = useState(false);
-  const [error, setError] = useState('');
-  const [guidance, setGuidance] = useState('');
-
-  async function loadHistory(selectedZone = zoneId) {
-    if (!site?.id) return;
-    const params = selectedZone ? `?zone_id=${encodeURIComponent(selectedZone)}` : '';
-    const headers = { Authorization: `Bearer ${token}` };
-    const [captureResponse, mediaResponse] = await Promise.all([
-      fetch(`${API}/api/v1/sites/${site.id}/captures${params}`, { headers }),
-      fetch(`${API}/api/v1/sites/${site.id}/media${params}`, { headers })
-    ]);
-    const [captureRows, mediaRows] = await Promise.all([captureResponse.json(), mediaResponse.json()]);
-    if (!captureResponse.ok) throw new Error(captureRows.detail || 'Could not load capture history');
-    if (!mediaResponse.ok) throw new Error(mediaRows.detail || 'Could not load site media');
-    setSessions(captureRows);
-    setMedia(mediaRows);
-  }
-
-  useEffect(() => {
-    if (!site?.id) return;
-    const controller = new AbortController();
-    const params = zoneId ? `?zone_id=${encodeURIComponent(zoneId)}` : '';
-    const headers = { Authorization: `Bearer ${token}` };
-    Promise.all([
-      fetch(`${API}/api/v1/sites/${site.id}/captures${params}`, { headers, signal: controller.signal }),
-      fetch(`${API}/api/v1/sites/${site.id}/media${params}`, { headers, signal: controller.signal })
-    ])
-      .then(async ([captureResponse, mediaResponse]) => {
-        const [captureRows, mediaRows] = await Promise.all([captureResponse.json(), mediaResponse.json()]);
-        if (!captureResponse.ok) throw new Error(captureRows.detail || 'Could not load capture history');
-        if (!mediaResponse.ok) throw new Error(mediaRows.detail || 'Could not load site media');
-        setSessions(captureRows);
-        setMedia(mediaRows);
-      })
-      .catch(loadError => {
-        if (!controller.signal.aborted) setError(loadError.message);
-      });
-    return () => controller.abort();
-  }, [site?.id, token, zoneId]);
-
-  async function openMedia(media) {
-    const preview = window.open('about:blank', '_blank');
-    if (!preview) {
-      setError('Allow pop-ups to preview this private capture.');
-      return;
-    }
-    preview.opener = null;
-    try {
-      const response = await fetch(`${API}/api/v1/captures/${media.id}`, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      if (!response.ok) throw new Error('The stored media could not be opened.');
-      const blob = await response.blob();
-      preview.location.href = URL.createObjectURL(blob);
-    } catch (previewError) {
-      preview.close();
-      setError(previewError.message || 'The stored media could not be opened.');
-    }
-  }
-
-  async function openSiteMedia(item) {
-    const preview = window.open('about:blank', '_blank');
-    if (!preview) {
-      setError('Allow pop-ups to preview this private site media.');
-      return;
-    }
-    preview.opener = null;
-    try {
-      const response = await fetch(`${API}/api/v1/site-media/${item.id}`, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      if (!response.ok) throw new Error('The stored media could not be opened.');
-      preview.location.href = URL.createObjectURL(await response.blob());
-    } catch (previewError) {
-      preview.close();
-      setError(previewError.message || 'The stored media could not be opened.');
-    }
-  }
-
-  async function submitCapture(event) {
-    event.preventDefault();
-    setError('');
-    setGuidance('');
-    if (!photos.length && !videos.length) {
-      setError('Select at least one photograph or video.');
-      return;
-    }
-
-    setUploading(true);
-    setProgress(0);
-    if (!zoneId) {
-      try {
-        const uploads = [...photos.map(file => [file, 'PHOTO']), ...videos.map(file => [file, 'VIDEO'])];
-        for (let index = 0; index < uploads.length; index += 1) {
-          const [file, mediaType] = uploads[index];
-          const form = new FormData();
-          form.append('file', file);
-          form.append('media_type', mediaType);
-          form.append('captured_at', new Date(`${captureDate}T00:00:00`).toISOString());
-          const response = await fetch(`${API}/api/v1/sites/${site.id}/media`, {
-            method: 'POST',
-            headers: { Authorization: `Bearer ${token}` },
-            body: form
-          });
-          const result = await response.json();
-          if (!response.ok) throw new Error(result.detail || 'Upload failed.');
-          setProgress(Math.round(((index + 1) / uploads.length) * 100));
-        }
-        setGuidance('Media uploaded to this project and saved to its site media records.');
-        setPhotos([]);
-        setVideos([]);
-        await loadHistory('');
-      } catch (uploadError) {
-        setError(uploadError.message || 'Upload failed.');
-      } finally {
-        setUploading(false);
-      }
-      return;
-    }
-
-    const form = new FormData();
-    form.append('capture_date', captureDate);
-    photos.forEach(file => form.append('photos', file));
-    videos.forEach(file => form.append('videos', file));
-
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', `${API}/api/v1/sites/${site.id}/zones/${zoneId}/captures`);
-    xhr.setRequestHeader('Authorization', `Bearer ${token}`);
-    xhr.upload.onprogress = event => {
-      if (event.lengthComputable) setProgress(Math.round((event.loaded / event.total) * 100));
-    };
-    xhr.onload = async () => {
-      setUploading(false);
-      if (xhr.status >= 200 && xhr.status < 300) {
-        try {
-          const result = JSON.parse(xhr.responseText);
-          setGuidance(result.guidance || 'Capture uploaded and ready for the capture history.');
-          setPhotos([]);
-          setVideos([]);
-          await loadHistory(zoneId);
-        } catch {
-          setError('The upload completed but the response could not be read.');
-        }
-      } else {
-        try {
-          setError(JSON.parse(xhr.responseText).detail || 'Upload failed.');
-        } catch {
-          setError('Upload failed.');
-        }
-      }
-    };
-    xhr.onerror = () => {
-      setUploading(false);
-      setError('Upload failed. Check your connection and try again.');
-    };
-    xhr.send(form);
-  }
-
-  const selectedZone = zones.find(zone => zone.id === zoneId);
-
-  return (
-    <div className="photo-updates">
-      <Panel title="Photo updates" kicker="CONSTRUCTION CAPTURE">
-        <form className="capture-form" onSubmit={submitCapture}>
-          <label>
-            <span>Construction zone (optional)</span>
-            <select value={zoneId} onChange={event => setZoneId(event.target.value)}>
-              <option value="">Project-wide (no zone)</option>
-              {zones.map(zone => (
-                <option key={zone.id} value={zone.id}>{zone.zone_code || zone.id} · {zone.name}</option>
-              ))}
-            </select>
-          </label>
-          <label>
-            <span>Capture date</span>
-            <input type="date" value={captureDate} max={TODAY} onChange={event => setCaptureDate(event.target.value)} />
-          </label>
-          <label>
-            <span>Photographs</span>
-            <input type="file" accept=".jpg,.jpeg,.png,image/jpeg,image/png" multiple onChange={event => setPhotos(Array.from(event.target.files || []))} />
-            <small>JPG, JPEG or PNG · 20 MB per image</small>
-          </label>
-          <label>
-            <span>Walk-around videos (optional)</span>
-            <input type="file" accept=".mp4,.mov,.webm,video/mp4,video/quicktime,video/webm" multiple onChange={event => setVideos(Array.from(event.target.files || []))} />
-            <small>MP4, MOV or WebM · 200 MB per video</small>
-          </label>
-          {error && <div className="capture-message capture-error" role="alert">{error}</div>}
-          {guidance && <div className="capture-message capture-guidance">{guidance}</div>}
-          {uploading && (
-            <div className="capture-progress">
-              <span style={{ width: `${progress}%` }} />
-              <small>Uploading {progress}%</small>
-            </div>
-          )}
-          <button className="button button-primary" type="submit" disabled={uploading}>
-            {uploading ? 'Uploading…' : `Upload to ${selectedZone?.name || site?.name || 'project'}`}
-          </button>
-        </form>
-      </Panel>
-
-      <Panel title="Capture history" kicker={zoneId ? 'SELECTED ZONE' : 'ALL ZONES'}>
-        {!sessions.length ? (
-          <div className="role-empty">No uploaded captures yet.</div>
-        ) : (
-          <div className="capture-history">
-            {sessions.map(session => (
-              <article className="capture-session" key={session.id}>
-                <div className="capture-session-head">
-                  <div>
-                    <b>{session.zone_name}</b>
-                    <small>{new Date(`${session.capture_date}T00:00:00`).toLocaleDateString()}</small>
-                  </div>
-                  <span className="capture-status">{session.status}</span>
-                </div>
-                <p>{session.photo_count} photograph(s) · {session.video_count} video(s)</p>
-                <div className="capture-media">
-                  {session.media.map(media => (
-                    <button
-                      key={media.id}
-                      type="button"
-                      onClick={() => openMedia(media)}
-                      title={media.filename}
-                    >
-                      {media.media_type === 'PHOTO' ? 'Photo' : 'Video'}
-                      <small>{Math.max(1, Math.round(media.size_bytes / 1024 / 1024))} MB</small>
-                    </button>
-                  ))}
-                </div>
-              </article>
-            ))}
-          </div>
-        )}
-      </Panel>
-
-      <Panel title="Site media library" kicker={zoneId ? 'SELECTED ZONE' : 'PROJECT AND ZONE MEDIA'}>
-        {media.length ? (
-          <div className="capture-history">
-            {media.map(item => (
-              <article className="capture-session" key={item.id}>
-                <div className="capture-session-head">
-                  <div>
-                    <b>{item.title || item.file_name}</b>
-                    <small>{item.zone_id ? zones.find(zone => zone.id === item.zone_id)?.name || 'Zone' : 'Project-wide'} · {item.media_type}</small>
-                  </div>
-                  <button type="button" className="role-link" onClick={() => openSiteMedia(item)}>Open</button>
-                </div>
-                <p>{item.file_name} · {Math.max(1, Math.round((item.file_size_bytes || 0) / 1024 / 1024))} MB</p>
-              </article>
-            ))}
-          </div>
-        ) : <div className="role-empty">No site media uploaded for this project or zone.</div>}
-      </Panel>
-    </div>
-  );
-}
-
-function ZoneBoundarySetup({ site, zones, token }) {
-  const [boundaries, setBoundaries] = useState([]);
-  const [zoneId, setZoneId] = useState('');
-  const [referenceId, setReferenceId] = useState('');
-  const [vertices, setVertices] = useState('');
-  const [error, setError] = useState('');
-  const [saved, setSaved] = useState('');
-
-  useEffect(() => {
-    if (!site?.id) return undefined;
-    const controller = new AbortController();
-    fetch(`${API}/api/v1/sites/${site.id}/zone-boundaries`, {
-      headers: { Authorization: `Bearer ${token}` },
-      signal: controller.signal
-    })
-      .then(async response => {
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.detail || 'Could not load surveyed zone boundaries');
-        return data;
-      })
-      .then(setBoundaries)
-      .catch(loadError => {
-        if (!controller.signal.aborted) setError(loadError.message);
-      });
-    return () => controller.abort();
-  }, [site?.id, token]);
-
-  function chooseZone(nextZoneId) {
-    setZoneId(nextZoneId);
-    const current = boundaries.find(boundary => boundary.zone_id === nextZoneId);
-    setReferenceId(current?.reference_id || '');
-    setVertices(current ? JSON.stringify(current.vertices, null, 2) : '');
-    setError('');
-    setSaved('');
-  }
-
-  async function saveBoundary(event) {
-    event.preventDefault();
-    setError('');
-    setSaved('');
-    let parsedVertices;
-    try {
-      parsedVertices = JSON.parse(vertices);
-    } catch {
-      setError('Boundary vertices must be valid JSON.');
-      return;
-    }
-    try {
-      const response = await fetch(`${API}/api/v1/zones/${zoneId}/boundary`, {
-        method: 'PUT',
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          coordinate_system: 'SITE_LOCAL_METERS',
-          reference_id: referenceId,
-          vertices: parsedVertices
-        })
-      });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.detail || 'Could not save zone boundary');
-      setBoundaries(current => [
-        ...current.filter(boundary => boundary.zone_id !== zoneId),
-        { ...result, zone_name: zones.find(zone => zone.id === zoneId)?.name, zone_code: zones.find(zone => zone.id === zoneId)?.zone_code }
-      ]);
-      setSaved('Surveyed boundary saved. It will be shown in 3D Site View.');
-    } catch (saveError) {
-      setError(saveError.message || 'Could not save zone boundary');
-    }
-  }
-
-  return (
-    <Panel title="Surveyed zone boundaries" kicker="SPATIAL REFERENCES">
-      <p className="boundary-help">
-        Enter measured 3D vertices in SITE_LOCAL_METERS and cite the real site-plan or ground-control reference.
-        The reference ID must match the reconstruction alignment reference. No boundary is inferred from a zone centroid.
-      </p>
-      <form className="zone-boundary-form" onSubmit={saveBoundary}>
-        <label>
-          <span>Zone</span>
-          <select value={zoneId} onChange={event => chooseZone(event.target.value)} required>
-            <option value="">Select a zone</option>
-            {zones.map(zone => <option key={zone.id} value={zone.id}>{zone.zone_code} · {zone.name}</option>)}
-          </select>
-        </label>
-        <label>
-          <span>Survey/reference ID</span>
-          <input value={referenceId} onChange={event => setReferenceId(event.target.value)} maxLength={180} required />
-        </label>
-        <label className="zone-boundary-vertices">
-          <span>Measured boundary vertices as JSON array of [x, y, z] points</span>
-          <textarea value={vertices} onChange={event => setVertices(event.target.value)} rows={4} placeholder="[[x, y, z], [x, y, z], [x, y, z]]" required />
-        </label>
-        {error && <div className="capture-message capture-error" role="alert">{error}</div>}
-        {saved && <div className="capture-message capture-guidance" role="status">{saved}</div>}
-        <button className="button button-primary" type="submit" disabled={!zoneId}>Save surveyed boundary</button>
-      </form>
-      <div className="zone-boundary-saved">
-        {boundaries.map(boundary => (
-          <span key={boundary.zone_id}>{boundary.zone_code} · {boundary.zone_name} <small>{boundary.vertices.length} points · {boundary.reference_id}</small></span>
-        ))}
-        {!boundaries.length && <small>No surveyed zone boundaries have been saved.</small>}
-      </div>
-    </Panel>
-  );
-}
-
-function Management({ site, zones, devices, saveDevice, token }) {
-  const [subtab, setSubtab] = useState('details');
-  const [deviceDrafts, setDeviceDrafts] = useState({});
-  const connectedCount = devices.filter(device => device.status === 'CONNECTED').length;
-  const staleCount = devices.filter(device => device.status === 'OFFLINE' && device.last_seen_at).length;
-  const offlineCount = devices.filter(device => device.status === 'NO DATA').length;
-
-  return (
-    <>
-      <div className="subtabs">
-        <button className={subtab === 'details' ? 'on' : ''} onClick={() => setSubtab('details')}>Site details</button>
-        <button className={subtab === 'zones' ? 'on' : ''} onClick={() => setSubtab('zones')}>Zones</button>
-        <button className={subtab === 'photos' ? 'on' : ''} onClick={() => setSubtab('photos')}>Photo updates</button>
-        <button className={subtab === 'devices' ? 'on' : ''} onClick={() => setSubtab('devices')}>Devices & Sensors</button>
-      </div>
-
-      {subtab === 'details' && (
-        <Panel title="Project details" kicker="SITE PROFILE">
-          <div className="site-details">
-            {[
-              ['Project name', site?.name || 'Not set'],
-              ['Project ID', site?.project_code || 'Not set'],
-              ['Address / Location', site?.address || 'Not set'],
-              ['Project type', site?.project_type || 'Not set'],
-              ['Site area', site?.area_acres != null ? `${site.area_acres} acres` : 'Not set'],
-              ['Start date', site?.start_date || 'Not set'],
-              ['Expected end date', site?.expected_end_date || 'Not set']
-            ].map(([a, b]) => (
-              <div key={a}>
-                <small>{a}</small>
-                <b>{b}</b>
-              </div>
-            ))}
-          </div>
-        </Panel>
-      )}
-
-      {subtab === 'zones' && (
-        <>
-          <Panel title="Operational zones" kicker="CONFIGURED ZONES">
-            {zones.map(z => (
-              <div className="management-zone" key={z.id}>
-                <b>{z.id}</b>
-                <span>{z.name}</span>
-                <small>{z.type}</small>
-                <span>{z.devices} devices</span>
-                <Risk value={z.risk} />
-              </div>
-            ))}
-          </Panel>
-          <ZoneBoundarySetup site={site} zones={zones} token={token} />
-        </>
-      )}
-
-      {subtab === 'photos' && (
-        <PhotoUpdates site={site} zones={zones} token={token} />
-      )}
-
-      {subtab === 'devices' && (
-        <Panel title="Device inventory & assignments" kicker="SENSOR HARDWARE">
-          <div className="device-stats">
-            <span><b>{connectedCount}</b> Connected</span>
-            <span><b>{staleCount}</b> Stale</span>
-            <span><b>{offlineCount}</b> Offline / no data</span>
-            <span>Site Manager can edit zone assignments and metadata. Security credential rotation remains restricted.</span>
-          </div>
-
-          <table className="role-table">
-            <thead>
-              <tr><th>Device UID</th><th>Name</th><th>Type</th><th>Source</th><th>Assigned Zone</th><th>Status</th><th>Last seen</th><th /></tr>
-            </thead>
-            <tbody>
-              {devices.map(device => {
-                  const draft = deviceDrafts[device.id] || {};
-                  const changed = Object.keys(draft).length > 0;
-                  return (
-                    <tr key={device.id}>
-                      <td><b>{device.device_uid}</b></td>
-                      <td><input aria-label={`Device name for ${device.device_uid}`} value={draft.name ?? device.name} onChange={e => setDeviceDrafts(current => ({ ...current, [device.id]: { ...current[device.id], name: e.target.value } }))} /></td>
-                      <td><input aria-label={`Device type for ${device.device_uid}`} value={draft.device_type ?? device.device_type} onChange={e => setDeviceDrafts(current => ({ ...current, [device.id]: { ...current[device.id], device_type: e.target.value } }))} /></td>
-                      <td><Tag type={device.source_type} /></td>
-                      <td>
-                        <select
-                          aria-label={`Zone assignment for ${device.device_uid}`}
-                          value={draft.zone_id ?? device.zone_id ?? ''}
-                          onChange={e => setDeviceDrafts(current => ({ ...current, [device.id]: { ...current[device.id], zone_id: e.target.value || null } }))}
-                        >
-                          <option value="">Unassigned</option>
-                          {zones.map(zone => <option key={zone.id} value={zone.id}>{zone.zone_code || zone.id} · {zone.name}</option>)}
-                        </select>
-                      </td>
-                      <td><Risk value={device.status} /></td>
-                      <td>{device.last_seen_at ? new Date(device.last_seen_at).toLocaleString() : 'No data'}</td>
-                      <td><button className="role-link" disabled={!changed} onClick={async () => {
-                        if (await saveDevice(device.id, draft)) {
-                          setDeviceDrafts(current => ({ ...current, [device.id]: {} }));
-                        }
-                      }}>Save</button></td>
-                    </tr>
-                  );
-                })}
-              {!devices.length && <tr><td colSpan={8} className="role-empty">No devices registered for this site.</td></tr>}
-            </tbody>
-          </table>
-        </Panel>
-      )}
-
     </>
   );
 }

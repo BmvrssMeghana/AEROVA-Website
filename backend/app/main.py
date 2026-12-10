@@ -321,7 +321,7 @@ def get_site(site_id: str, user: User = Depends(current_user), db: Session = Dep
 
 @app.patch(f"{API}/sites/{{site_id}}")
 def update_site(site_id: str, body: dict[str, Any], user: User = Depends(current_user), db: Session = Depends(get_db)):
-    site = site_for_user(db, user, site_id); membership = membership_for(db, user, site.organization_id); require_role(membership, ROLES_OPERATOR)
+    site = site_for_user(db, user, site_id); membership = membership_for(db, user, site.organization_id); require_role(membership, ROLES_MANAGE)
     if "thresholds" in body:
         if membership.role != "CUSTOMER_MANAGER":
             raise HTTPException(403, "Only the Customer Manager can change site thresholds")
@@ -345,8 +345,9 @@ def update_site(site_id: str, body: dict[str, Any], user: User = Depends(current
                 row.warning_value = warning if warning not in ("", None) else None
                 row.critical_value = critical if critical not in ("", None) else None
                 row.is_enabled = row.warning_value is not None or row.critical_value is not None
+    # Project ID (project_code) and internal IDs are strictly immutable
     allowed = {
-        "name", "project_code", "project_type", "description", "address", "city", "state",
+        "name", "project_type", "description", "address", "city", "state",
         "country", "latitude", "longitude", "area_acres", "built_up_area_sqft", "phase",
         "status", "start_date", "expected_end_date", "operating_start", "operating_end",
         "timezone", "nearby_receptors",
@@ -359,13 +360,13 @@ def update_site(site_id: str, body: dict[str, Any], user: User = Depends(current
 @app.get(f"{API}/sites/{{site_id}}/zones")
 def get_zones(site_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
     site = site_for_user(db, user, site_id)
-    return [zone_json(z)     for z in db.query(Zone).filter_by(site_id=site.id).order_by(Zone.zone_code).all()]
+    return [zone_json(z) for z in db.query(Zone).filter_by(site_id=site.id).order_by(Zone.zone_code).all()]
 
-def zone_json(z): return {"id": z.id, "site_id": z.site_id, "zone_code": z.zone_code, "name": z.name, "zone_type": z.zone_type, "description": z.description, "centroid_lat": z.centroid_lat, "centroid_lon": z.centroid_lon, "risk_level": z.risk_level, "area_sq_m": z.area_sq_m}
+def zone_json(z): return {"id": z.id, "site_id": z.site_id, "zone_code": z.zone_code, "name": z.name, "zone_type": z.zone_type, "description": z.description, "centroid_lat": z.centroid_lat, "centroid_lon": z.centroid_lon, "risk_level": z.risk_level, "area_sq_m": z.area_sq_m, "boundary_geojson": z.boundary_geojson, "status": z.status}
 
 @app.post(f"{API}/sites/{{site_id}}/zones", status_code=201)
 def add_zone(site_id: str, body: ZoneCreate, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    site = site_for_user(db, user, site_id); require_role(membership_for(db, user, site.organization_id), ROLES_OPERATOR)
+    site = site_for_user(db, user, site_id); require_role(membership_for(db, user, site.organization_id), ROLES_MANAGE)
     if db.query(Zone).filter_by(site_id=site_id, zone_code=body.zone_code).first(): raise HTTPException(409, "Zone code already exists")
     zone = Zone(site_id=site_id, **body.model_dump()); db.add(zone); audit(db, site.organization_id, user.id, "ZONE_CREATED", "zone", zone.id); db.commit(); db.refresh(zone)
     return zone_json(zone)
@@ -374,15 +375,44 @@ def add_zone(site_id: str, body: ZoneCreate, user: User = Depends(current_user),
 def update_zone(zone_id: str, body: dict[str, Any], user: User = Depends(current_user), db: Session = Depends(get_db)):
     zone = db.get(Zone, zone_id)
     if not zone: raise HTTPException(404, "Zone not found")
-    site = site_for_user(db, user, zone.site_id); require_role(membership_for(db, user, site.organization_id), ROLES_OPERATOR)
-    for key in ("name", "zone_code", "zone_type", "description", "centroid_lat", "centroid_lon", "risk_level", "area_sq_m"):
+    site = site_for_user(db, user, zone.site_id); require_role(membership_for(db, user, site.organization_id), ROLES_MANAGE)
+    # Zone ID and zone_code are strictly immutable
+    for key in ("name", "zone_type", "description", "centroid_lat", "centroid_lon", "risk_level", "area_sq_m", "boundary_geojson", "status"):
         if key in body: setattr(zone, key, body[key])
     audit(db, site.organization_id, user.id, "ZONE_UPDATED", "zone", zone.id, {"fields": list(body.keys())}); db.commit(); db.refresh(zone)
     return zone_json(zone)
 
+def _clear_fk_references(db: Session, fk_col: str, fk_val: str, nullify_tables: tuple[str, ...], delete_tables: tuple[str, ...] = ()):
+    for tbl in nullify_tables:
+        key = f"{DB_TABLE_PREFIX}{tbl}" if DB_TABLE_PREFIX else tbl
+        table_obj = Base.metadata.tables.get(key)
+        if table_obj is not None and fk_col in table_obj.c:
+            db.execute(table_obj.update().where(table_obj.c[fk_col] == fk_val).values({fk_col: None}))
+    for tbl in delete_tables:
+        key = f"{DB_TABLE_PREFIX}{tbl}" if DB_TABLE_PREFIX else tbl
+        table_obj = Base.metadata.tables.get(key)
+        if table_obj is not None and fk_col in table_obj.c:
+            db.execute(table_obj.delete().where(table_obj.c[fk_col] == fk_val))
+
+@app.delete(f"{API}/zones/{{zone_id}}")
+def delete_zone(zone_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    zone = db.get(Zone, zone_id)
+    if not zone: raise HTTPException(404, "Zone not found")
+    site = site_for_user(db, user, zone.site_id); require_role(membership_for(db, user, site.organization_id), ROLES_MANAGE)
+    _clear_fk_references(
+        db,
+        "zone_id",
+        zone.id,
+        nullify_tables=("devices", "site_media", "construction_activities", "site_schedules", "alerts", "interventions", "water_tasks", "water_resource_events", "sensor_readings", "telemetry_events", "risk_assessments", "predictions", "site_photo_annotations", "equipment", "workers", "vehicles"),
+        delete_tables=("zone_thresholds", "site_manager_zone_assignments", "zone_spatial_boundaries", "reconstruction_versions", "reconstruction_jobs", "capture_sessions"),
+    )
+    audit(db, site.organization_id, user.id, "ZONE_DELETED", "zone", zone.id, {"zone_code": zone.zone_code, "name": zone.name})
+    db.delete(zone); db.commit()
+    return {"status": "deleted", "id": zone_id}
+
 @app.put(f"{API}/sites/{{site_id}}/map")
 def save_map(site_id: str, body: dict[str, Any], user: User = Depends(current_user), db: Session = Depends(get_db)):
-    site = site_for_user(db, user, site_id); require_role(membership_for(db, user, site.organization_id), ROLES_OPERATOR)
+    site = site_for_user(db, user, site_id); require_role(membership_for(db, user, site.organization_id), ROLES_MANAGE)
     boundary = body.get("boundary_geojson")
     if boundary and (boundary.get("type") != "Polygon" or not boundary.get("coordinates")):
         raise HTTPException(422, "Boundary must be a GeoJSON Polygon using WGS84 longitude/latitude coordinates")
@@ -393,9 +423,33 @@ def save_map(site_id: str, body: dict[str, Any], user: User = Depends(current_us
     db.add(config); audit(db, site.organization_id, user.id, "SITE_MAP_SAVED", "site_map", config.id, {"version": config.version}); db.commit()
     return {"site_id": site_id, "boundary_name": config.boundary_name, "boundary_geojson": config.geometry_geojson, "version": config.version}
 
+@app.get(f"{API}/sites/{{site_id}}/assets")
+def list_assets(site_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    site = site_for_user(db, user, site_id)
+    rows = db.query(SiteAsset).filter_by(site_id=site.id).order_by(desc(SiteAsset.is_primary), desc(SiteAsset.created_at)).all()
+    return [{
+        "id": a.id,
+        "site_id": a.site_id,
+        "filename": a.filename,
+        "mime_type": a.mime_type,
+        "asset_type": a.asset_type,
+        "is_primary": bool(a.is_primary),
+        "georeference": a.georeference or {},
+        "uploaded_at": a.created_at.isoformat() if a.created_at else None,
+        "preview_url": f"{API}/assets/{a.id}",
+    } for a in rows]
+
 @app.post(f"{API}/sites/{{site_id}}/assets", status_code=201)
-async def upload_asset(site_id: str, file: UploadFile = File(...), asset_type: str = "SITE_PLAN", user: User = Depends(current_user), db: Session = Depends(get_db)):
-    site = site_for_user(db, user, site_id); require_role(membership_for(db, user, site.organization_id), ROLES_OPERATOR)
+async def upload_asset(
+    site_id: str,
+    file: UploadFile = File(...),
+    asset_type: str = "SITE_PLAN",
+    width_meters: float | None = None,
+    height_meters: float | None = None,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    site = site_for_user(db, user, site_id); require_role(membership_for(db, user, site.organization_id), ROLES_MANAGE)
     filename = Path(file.filename or "upload").name
     ext = Path(filename).suffix.lower()
     accepted = {".png": ("image/png", b"\x89PNG\r\n\x1a\n"), ".jpg": ("image/jpeg", b"\xff\xd8\xff"), ".jpeg": ("image/jpeg", b"\xff\xd8\xff"), ".pdf": ("application/pdf", b"%PDF-")}
@@ -408,9 +462,40 @@ async def upload_asset(site_id: str, file: UploadFile = File(...), asset_type: s
     object_name = f"{uuid.uuid4().hex}{ext}"; path = (directory / object_name).resolve()
     if directory not in path.parents: raise HTTPException(400, "Invalid file name")
     path.write_bytes(data)
-    asset = SiteAsset(site_id=site.id, object_key=str(path), filename=filename, mime_type=mime, asset_type=asset_type, is_primary=not db.query(SiteAsset).filter_by(site_id=site.id).first())
-    db.add(asset); db.commit(); db.refresh(asset)
-    return {"id": asset.id, "filename": filename, "mime_type": mime, "size_bytes": len(data), "asset_type": asset.asset_type, "created_at": asset.created_at.isoformat(), "preview_url": f"{API}/assets/{asset.id}"}
+    if asset_type == "SITE_PLAN":
+        db.query(SiteAsset).filter_by(site_id=site.id, layout_name="SITE_PLAN").update({"is_primary": False})
+    georef = {}
+    if width_meters and width_meters > 0: georef["width_meters"] = float(width_meters)
+    if height_meters and height_meters > 0: georef["height_meters"] = float(height_meters)
+    asset = SiteAsset(site_id=site.id, object_key=str(path), filename=filename, mime_type=mime, asset_type=asset_type, is_primary=True, georeference=georef, uploaded_by=user.id, created_at=now())
+    db.add(asset); audit(db, site.organization_id, user.id, "SITE_LAYOUT_UPLOADED", "site_layout", asset.id, {"filename": filename, "asset_type": asset_type}); db.commit(); db.refresh(asset)
+    return {"id": asset.id, "filename": filename, "mime_type": mime, "size_bytes": len(data), "asset_type": asset.asset_type, "is_primary": bool(asset.is_primary), "georeference": asset.georeference or {}, "created_at": asset.created_at.isoformat(), "preview_url": f"{API}/assets/{asset.id}"}
+
+@app.patch(f"{API}/assets/{{asset_id}}/georeference")
+def update_asset_georeference(asset_id: str, body: dict[str, Any], user: User = Depends(current_user), db: Session = Depends(get_db)):
+    asset = db.get(SiteAsset, asset_id)
+    if not asset: raise HTTPException(404, "Asset not found")
+    site = site_for_user(db, user, asset.site_id); require_role(membership_for(db, user, site.organization_id), ROLES_MANAGE)
+    georef = dict(asset.georeference or {})
+    for key in ("width_meters", "height_meters", "image_width", "image_height", "scale_note"):
+        if key in body: georef[key] = body[key]
+    asset.georeference = georef
+    if body.get("is_primary"):
+        db.query(SiteAsset).filter_by(site_id=site.id).update({"is_primary": False})
+        asset.is_primary = True
+    audit(db, site.organization_id, user.id, "SITE_LAYOUT_CALIBRATED", "site_layout", asset.id, georef); db.commit(); db.refresh(asset)
+    return {"id": asset.id, "georeference": asset.georeference or {}, "is_primary": bool(asset.is_primary)}
+
+@app.delete(f"{API}/assets/{{asset_id}}")
+def delete_asset(asset_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    asset = db.get(SiteAsset, asset_id)
+    if not asset: raise HTTPException(404, "Asset not found")
+    site = site_for_user(db, user, asset.site_id); require_role(membership_for(db, user, site.organization_id), ROLES_MANAGE)
+    path = Path(asset.object_key).resolve()
+    audit(db, site.organization_id, user.id, "SITE_LAYOUT_DELETED", "site_layout", asset.id, {"filename": asset.filename})
+    db.delete(asset); db.commit()
+    if path.is_file(): path.unlink(missing_ok=True)
+    return {"status": "deleted", "id": asset_id}
 
 @app.post(f"{API}/sites/{{site_id}}/media", status_code=201)
 async def upload_site_media(
@@ -421,6 +506,7 @@ async def upload_site_media(
     captured_at: datetime | None = Form(default=None),
     title: str | None = Form(default=None),
     description: str | None = Form(default=None),
+    camera_metadata: str | None = Form(default=None),
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ):
@@ -478,6 +564,14 @@ async def upload_site_media(
     if signature and signature not in data[:16]:
         raise HTTPException(415, "File contents do not match the file type")
 
+    parsed_cam = {}
+    if camera_metadata:
+        try:
+            parsed_cam = json.loads(camera_metadata)
+            if not isinstance(parsed_cam, dict): parsed_cam = {}
+        except Exception:
+            parsed_cam = {}
+
     directory = (UPLOAD_ROOT / "media" / site.id).resolve()
     directory.mkdir(parents=True, exist_ok=True)
     object_name = f"{uuid.uuid4().hex}{extension}"
@@ -503,6 +597,7 @@ async def upload_site_media(
         captured_at=captured_at,
         uploaded_by=user.id,
         upload_source="WEB",
+        camera_metadata=parsed_cam,
         is_visible=True,
     )
     try:
@@ -534,6 +629,10 @@ async def upload_site_media(
         "site_id": site.id,
         "zone_id": zone.id if zone else None,
         "media_type": media_type,
+        "title": media.title,
+        "description": media.description,
+        "camera_metadata": media.camera_metadata or {},
+        "uploaded_by": user.id,
         "file_name": filename,
         "mime_type": mime,
         "file_size_bytes": len(data),
@@ -555,13 +654,56 @@ def list_site_media(site_id: str, zone_id: str | None = None, user: User = Depen
         "zone_id": item.zone_id,
         "media_type": item.media_type,
         "title": item.title,
+        "description": item.description,
         "file_name": item.file_name,
         "mime_type": item.mime_type,
         "file_size_bytes": item.file_size_bytes,
+        "camera_metadata": item.camera_metadata or {},
+        "uploaded_by": item.uploaded_by,
         "captured_at": item.captured_at.isoformat() if item.captured_at else None,
         "created_at": item.created_at.isoformat() if item.created_at else None,
         "download_url": f"{API}/site-media/{item.id}",
     } for item in query.order_by(desc(SiteMedia.created_at)).limit(500).all()]
+
+@app.patch(f"{API}/site-media/{{media_id}}")
+def update_site_media(media_id: str, body: dict[str, Any], user: User = Depends(current_user), db: Session = Depends(get_db)):
+    media = db.get(SiteMedia, media_id)
+    if not media or not media.is_visible:
+        raise HTTPException(404, "Site media not found")
+    site = site_for_user(db, user, media.site_id)
+    membership = membership_for(db, user, site.organization_id)
+    require_role(membership, ROLES_OPERATOR)
+    if membership.role == "SITE_MANAGER" and media.uploaded_by and media.uploaded_by != user.id:
+        raise HTTPException(403, "Site Managers can only edit photographs they uploaded")
+    if "zone_id" in body:
+        zid = body["zone_id"]
+        if zid and not db.query(Zone).filter_by(id=zid, site_id=site.id).first():
+            raise HTTPException(422, "Zone does not belong to this site")
+        media.zone_id = zid or None
+    if "title" in body and body["title"] is not None:
+        media.title = str(body["title"]).strip()[:180]
+    if "description" in body:
+        media.description = str(body["description"])[:2000] if body["description"] is not None else None
+    if "camera_metadata" in body and isinstance(body["camera_metadata"], dict):
+        media.camera_metadata = {**(media.camera_metadata or {}), **body["camera_metadata"]}
+    audit(db, site.organization_id, user.id, "SITE_MEDIA_UPDATED", "site_media", media.id, {"fields": list(body.keys())})
+    db.commit()
+    return {"id": media.id, "zone_id": media.zone_id, "title": media.title, "description": media.description, "camera_metadata": media.camera_metadata or {}}
+
+@app.delete(f"{API}/site-media/{{media_id}}")
+def delete_site_media(media_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    media = db.get(SiteMedia, media_id)
+    if not media or not media.is_visible:
+        raise HTTPException(404, "Site media not found")
+    site = site_for_user(db, user, media.site_id)
+    membership = membership_for(db, user, site.organization_id)
+    require_role(membership, ROLES_OPERATOR)
+    if membership.role == "SITE_MANAGER" and media.uploaded_by and media.uploaded_by != user.id:
+        raise HTTPException(403, "Site Managers can only remove photographs they uploaded")
+    media.is_visible = False
+    audit(db, site.organization_id, user.id, "SITE_MEDIA_DELETED", "site_media", media.id, {"zone_id": media.zone_id, "file_name": media.file_name})
+    db.commit()
+    return {"status": "deleted", "id": media_id}
 
 @app.get(f"{API}/site-media/{{media_id}}")
 def download_site_media(media_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
@@ -771,6 +913,28 @@ def capture_history(site_id: str, zone_id: str | None = None, user: User = Depen
             } for row in media],
         })
     return rows
+
+@app.delete(f"{API}/captures/{{media_id}}")
+def delete_capture_media(media_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    media = db.get(CaptureMedia, media_id)
+    if not media:
+        raise HTTPException(404, "Capture media not found")
+    session = db.get(CaptureSession, media.session_id)
+    if not session:
+        raise HTTPException(404, "Capture session not found")
+    site = site_for_user(db, user, session.site_id)
+    membership = membership_for(db, user, site.organization_id)
+    require_role(membership, ROLES_OPERATOR)
+    if membership.role == "SITE_MANAGER" and session.uploaded_by and session.uploaded_by != user.id:
+        raise HTTPException(403, "Site Managers can only remove captures they uploaded")
+    db.query(SiteMedia).filter_by(site_id=site.id, storage_key=media.storage_key).update({"is_visible": False})
+    path = Path(media.storage_key).resolve()
+    audit(db, site.organization_id, user.id, "CAPTURE_MEDIA_DELETED", "capture_media", media.id, {"zone_id": session.zone_id, "filename": media.original_filename})
+    db.delete(media)
+    db.commit()
+    if path.is_file():
+        path.unlink(missing_ok=True)
+    return {"status": "deleted", "id": media_id}
 
 @app.get(f"{API}/captures/{{media_id}}")
 def download_capture_media(media_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
@@ -1049,9 +1213,12 @@ def provision_device(body: DeviceProvision, user: User = Depends(current_user), 
     if body.zone_id and not db.query(Zone).filter_by(id=body.zone_id, site_id=site.id).first(): raise HTTPException(422, "Zone does not belong to this site")
     if db.query(Device).filter_by(device_uid=body.device_uid).first(): raise HTTPException(409, "Device ID already provisioned")
     credential = secrets.token_urlsafe(32)
-    device = Device(site_id=site.id, zone_id=body.zone_id, device_uid=body.device_uid, name=body.name, device_type=body.device_type, source_type=body.source_type, scope=body.scope, manufacturer=body.manufacturer, model=body.model, credential_hash=hashlib.sha256(credential.encode()).hexdigest(), firmware=body.firmware, protocol=body.protocol, latitude=body.latitude, longitude=body.longitude, status="ACTIVE", metadata={"metrics": body.metrics})
+    meta = dict(body.metadata or {})
+    meta["metrics"] = body.metrics
+    meta["_credential_hash"] = hashlib.sha256(credential.encode()).hexdigest()
+    device = Device(site_id=site.id, zone_id=body.zone_id, device_uid=body.device_uid, name=body.name, device_type=body.device_type, source_type=body.source_type, scope=body.scope or "ZONE", manufacturer=body.manufacturer, model=body.model, firmware=body.firmware, protocol=body.protocol, calibration_due=body.calibration_due, latitude=body.latitude, longitude=body.longitude, status="ACTIVE", metadata=meta)
     db.add(device); audit(db, site.organization_id, user.id, "DEVICE_PROVISIONED", "device", device.id, {"device_uid": body.device_uid, "source_type": body.source_type}); db.commit(); db.refresh(device)
-    return {"id": device.id, "device_uid": device.device_uid, "credential": credential, "warning": "Copy this credential now. It is only shown once."}
+    return {"id": device.id, "device_uid": device.device_uid, "name": device.name, "zone_id": device.zone_id, "credential": credential, "warning": "Copy this credential now. It is only shown once."}
 
 METRIC_RANGES = {"pm10_ug_m3": (0, 5000), "pm25_ug_m3": (0, 2500), "temperature_c": (-50, 80), "humidity_pct": (0, 100), "wind_speed_kmh": (0, 250), "wind_direction_deg": (0, 360), "soil_moisture_pct": (0, 100), "tank_level_pct": (0, 100), "water_flow_lpm": (0, 10000), "rain_mm_h": (0, 500), "worker_count": (0, 10000), "vehicle_count": (0, 10000), "gas_raw_pct": (0, 100), "gas_ppm": (0, 100000), "vibration_level": (0, 100000), "vibration_mm_s": (0, 100000), "vibration_g": (0, 1000)}
 
@@ -1282,17 +1449,27 @@ def list_devices(site_id: str, user: User = Depends(current_user), db: Session =
     rows=[]
     for d in db.query(Device).filter_by(site_id=site.id).order_by(Device.name).all():
         fresh=bool(d.last_seen_at and d.last_seen_at>=now()-timedelta(seconds=60))
+        raw_meta = dict(d.metadata or {})
+        raw_meta.pop("_credential_hash", None)
         rows.append({
             "id":d.id,
             "device_uid":d.device_uid,
             "name":d.name,
             "device_type":d.device_type,
             "source_type":d.source_type,
+            "scope":d.scope,
+            "manufacturer":d.manufacturer,
+            "model":d.model,
+            "firmware":d.firmware,
+            "protocol":d.protocol,
+            "latitude":d.latitude,
+            "longitude":d.longitude,
             "zone_id":d.zone_id,
             "enabled":d.enabled,
             "recorded_status":d.status,
             "last_seen_at":d.last_seen_at.isoformat() if d.last_seen_at else None,
             "calibration_due":d.calibration_due.isoformat() if d.calibration_due else None,
+            "metadata":raw_meta,
             "status":"CONNECTED" if fresh else "OFFLINE" if d.last_seen_at else "NO DATA",
         })
     return rows
@@ -1302,24 +1479,60 @@ def update_device(device_id: str, body: dict[str, Any], user: User = Depends(cur
     device=db.get(Device,device_id)
     if not device: raise HTTPException(404,"Device not found")
     site=site_for_user(db,user,device.site_id)
-    require_role(membership_for(db,user,site.organization_id),ROLES_OPERATOR)
-    if not body or not set(body).issubset({"zone_id","name","device_type","firmware"}):
-        raise HTTPException(422,"Only device metadata and site-level zone assignment can be updated")
+    # Only Customer Manager can edit/modify devices and sensors; device_uid and id are immutable
+    require_role(membership_for(db,user,site.organization_id),ROLES_MANAGE)
+    allowed={"zone_id","name","device_type","firmware","manufacturer","model","protocol","scope","calibration_due","latitude","longitude","status","metadata"}
+    if not body or not set(body).issubset(allowed):
+        raise HTTPException(422,"Only permitted device metadata, location and zone assignment can be updated")
     if "zone_id" in body:
         zone_id=body["zone_id"]
         if zone_id is not None and not db.query(Zone).filter_by(id=zone_id,site_id=site.id).first():
             raise HTTPException(422,"Zone does not belong to this site")
         device.zone_id=zone_id
-    limits={"name":180,"device_type":80,"firmware":80}
-    for key in ("name","device_type","firmware"):
+    limits={"name":180,"device_type":80,"firmware":80,"manufacturer":120,"model":120,"protocol":60,"scope":24,"status":24}
+    for key, max_len in limits.items():
         if key in body:
             value=body[key]
-            if not isinstance(value,str) or not value.strip() or len(value)>limits[key]:
-                raise HTTPException(422,f"{key} must be a non-empty string of at most {limits[key]} characters")
+            if value is None and key in ("firmware","manufacturer","model","protocol","scope"):
+                setattr(device,key,None)
+                continue
+            if not isinstance(value,str) or not value.strip() or len(value)>max_len:
+                raise HTTPException(422,f"{key} must be a non-empty string of at most {max_len} characters")
             setattr(device,key,value.strip())
+    for coord in ("latitude","longitude"):
+        if coord in body:
+            device_val = body[coord]
+            setattr(device, coord, float(device_val) if device_val not in ("", None) else None)
+    if "calibration_due" in body:
+        cd = body["calibration_due"]
+        device.calibration_due = date.fromisoformat(cd) if cd else None
+    if "metadata" in body and isinstance(body["metadata"], dict):
+        next_meta = dict(device.metadata or {})
+        for k, v in body["metadata"].items():
+            if k != "_credential_hash":
+                next_meta[k] = v
+        device.metadata = next_meta
     audit(db,site.organization_id,user.id,"DEVICE_UPDATED","device",device.id,{"fields":list(body.keys())})
     db.commit();db.refresh(device)
-    return {"id":device.id,"device_uid":device.device_uid,"name":device.name,"device_type":device.device_type,"firmware":device.firmware,"zone_id":device.zone_id,"source_type":device.source_type}
+    clean_meta = dict(device.metadata or {}); clean_meta.pop("_credential_hash", None)
+    return {"id":device.id,"device_uid":device.device_uid,"name":device.name,"device_type":device.device_type,"firmware":device.firmware,"manufacturer":device.manufacturer,"model":device.model,"zone_id":device.zone_id,"source_type":device.source_type,"latitude":device.latitude,"longitude":device.longitude,"calibration_due":device.calibration_due.isoformat() if device.calibration_due else None,"recorded_status":device.status,"metadata":clean_meta}
+
+@app.delete(f"{API}/devices/{{device_id}}")
+def delete_device(device_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    device=db.get(Device,device_id)
+    if not device: raise HTTPException(404,"Device not found")
+    site=site_for_user(db,user,device.site_id)
+    require_role(membership_for(db,user,site.organization_id),ROLES_MANAGE)
+    _clear_fk_references(
+        db,
+        "device_id",
+        device.id,
+        nullify_tables=("telemetry_events","sensor_readings","alerts","control_commands"),
+        delete_tables=("device_metrics","device_calibrations","device_connection_logs"),
+    )
+    audit(db,site.organization_id,user.id,"DEVICE_DELETED","device",device.id,{"device_uid":device.device_uid,"name":device.name})
+    db.delete(device);db.commit()
+    return {"status":"deleted","id":device_id}
 
 @app.get(f"{API}/sites/{{site_id}}/overview")
 def overview(site_id: str, range: str = "24 hours", source: str | None = None, zone_id: str | None = None, device_uid: str | None = None, user: User = Depends(current_user), db: Session = Depends(get_db)):
@@ -1425,7 +1638,7 @@ def save_zone_boundary(zone_id: str, body: dict[str, Any], user: User = Depends(
     if not zone:
         raise HTTPException(404, "Zone not found")
     site = site_for_user(db, user, zone.site_id)
-    require_role(membership_for(db, user, site.organization_id), ROLES_OPERATOR)
+    require_role(membership_for(db, user, site.organization_id), ROLES_MANAGE)
     vertices = body.get("vertices")
     reference_id = body.get("reference_id")
     if body.get("coordinate_system") != "SITE_LOCAL_METERS":
@@ -1450,7 +1663,18 @@ def save_zone_boundary(zone_id: str, body: dict[str, Any], user: User = Depends(
     boundary.reference_id = reference_id.strip()[:180]
     boundary.vertices = vertices
     boundary.updated_by = user.id
+    boundary.updated_at = now()
     db.add(boundary)
+    # Persist drawing-space polygon & reference metadata directly on Zone as well
+    drawing_polygon = body.get("drawing_polygon")
+    geo = dict(zone.boundary_geojson or {})
+    geo["site_local_vertices"] = vertices
+    geo["reference_id"] = boundary.reference_id
+    if isinstance(drawing_polygon, list) and len(drawing_polygon) >= 3:
+        geo["drawing_polygon"] = drawing_polygon
+    if body.get("drawing_asset_id"):
+        geo["drawing_asset_id"] = body.get("drawing_asset_id")
+    zone.boundary_geojson = geo
     audit(db, site.organization_id, user.id, "ZONE_BOUNDARY_UPDATED", "zone_boundary", boundary.id, {
         "zone_id": zone.id,
         "reference_id": boundary.reference_id,
@@ -1463,7 +1687,112 @@ def save_zone_boundary(zone_id: str, body: dict[str, Any], user: User = Depends(
         "coordinate_system": boundary.coordinate_system,
         "reference_id": boundary.reference_id,
         "vertices": boundary.vertices,
+        "drawing_polygon": geo.get("drawing_polygon"),
+        "drawing_asset_id": geo.get("drawing_asset_id"),
         "updated_at": boundary.updated_at.isoformat(),
+    }
+
+@app.get(f"{API}/sites/{{site_id}}/3d-scene-data")
+def get_3d_scene_data(site_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    site = site_for_user(db, user, site_id)
+    assets = db.query(SiteAsset).filter_by(site_id=site.id).order_by(desc(SiteAsset.is_primary), desc(SiteAsset.created_at)).all()
+    image_layouts = [a for a in assets if (a.mime_type or "").startswith("image/")]
+    primary_layout = image_layouts[0] if image_layouts else (assets[0] if assets else None)
+    zones = db.query(Zone).filter_by(site_id=site.id).order_by(Zone.zone_code).all()
+    boundaries = {b.zone_id: b for b in db.query(ZoneBoundary).filter_by(site_id=site.id).all()}
+    media_rows = db.query(SiteMedia).filter_by(site_id=site.id, is_visible=True).filter(
+        SiteMedia.media_type.in_(["PHOTO", "PANORAMA", "DRONE_IMAGE"])
+    ).order_by(desc(SiteMedia.created_at)).all()
+    photos_by_zone = {}
+    for m in media_rows:
+        if m.zone_id:
+            photos_by_zone.setdefault(m.zone_id, []).append({
+                "id": m.id,
+                "zone_id": m.zone_id,
+                "media_type": m.media_type,
+                "title": m.title or m.file_name,
+                "description": m.description,
+                "file_name": m.file_name,
+                "mime_type": m.mime_type,
+                "camera_metadata": m.camera_metadata or {},
+                "uploaded_by": m.uploaded_by,
+                "captured_at": m.captured_at.isoformat() if m.captured_at else None,
+                "created_at": m.created_at.isoformat() if m.created_at else None,
+                "download_url": f"{API}/site-media/{m.id}",
+            })
+    versions = db.query(ReconstructionVersion).filter_by(site_id=site.id).order_by(ReconstructionVersion.zone_id, desc(ReconstructionVersion.version)).all()
+    published_by_zone = {}
+    for v in versions:
+        if v.status in {"PUBLISHED", "ARCHIVED"}:
+            published_by_zone.setdefault(v.zone_id, []).append(v)
+
+    zone_payloads = []
+    for z in zones:
+        z_photos = photos_by_zone.get(z.id, [])
+        zb = boundaries.get(z.id)
+        has_published_mesh = bool(published_by_zone.get(z.id))
+        if has_published_mesh:
+            recon_mode = "PUBLISHED_3D_MESH"
+        elif len(z_photos) >= 2 and (zb or (z.boundary_geojson or {}).get("drawing_polygon")):
+            recon_mode = "IMAGE_BASED_3D"
+        elif len(z_photos) >= 2:
+            recon_mode = "IMAGE_BASED_3D_UNBOUNDED"
+        elif len(z_photos) == 1:
+            recon_mode = "INSUFFICIENT_PHOTOS"
+        else:
+            recon_mode = "NO_PHOTOS"
+        zone_payloads.append({
+            **zone_json(z),
+            "surveyed_boundary": {
+                "zone_id": zb.zone_id,
+                "zone_name": z.name,
+                "zone_code": z.zone_code,
+                "coordinate_system": zb.coordinate_system,
+                "reference_id": zb.reference_id,
+                "vertices": zb.vertices,
+                "updated_at": zb.updated_at.isoformat(),
+            } if zb else None,
+            "photos": z_photos,
+            "photo_count": len(z_photos),
+            "reconstruction_mode": recon_mode,
+        })
+
+    devices_payload = []
+    for d in db.query(Device).filter_by(site_id=site.id).order_by(Device.name).all():
+        fresh = bool(d.last_seen_at and d.last_seen_at >= now() - timedelta(seconds=60))
+        meta = dict(d.metadata or {}); meta.pop("_credential_hash", None)
+        latest_ev = db.query(TelemetryEvent).filter_by(device_id=d.id).order_by(desc(TelemetryEvent.received_at)).first()
+        latest_metrics = latest_ev.metrics if latest_ev else None
+        if not latest_metrics:
+            r_rows = reading_events(db, site.id, device_id=d.id, limit=1)
+            latest_metrics = r_rows[-1].metrics if r_rows else None
+        devices_payload.append({
+            "id": d.id,
+            "device_uid": d.device_uid,
+            "name": d.name,
+            "device_type": d.device_type,
+            "source_type": d.source_type,
+            "zone_id": d.zone_id,
+            "status": "CONNECTED" if fresh else "OFFLINE" if d.last_seen_at else "NO DATA",
+            "last_seen_at": d.last_seen_at.isoformat() if d.last_seen_at else None,
+            "calibration_due": d.calibration_due.isoformat() if d.calibration_due else None,
+            "latitude": d.latitude,
+            "longitude": d.longitude,
+            "metadata": meta,
+            "latest_metrics": latest_metrics or {},
+        })
+
+    return {
+        "site": site_json(site, db),
+        "layout": {
+            "id": primary_layout.id,
+            "filename": primary_layout.filename,
+            "mime_type": primary_layout.mime_type,
+            "georeference": primary_layout.georeference or {},
+            "preview_url": f"{API}/assets/{primary_layout.id}",
+        } if primary_layout else None,
+        "zones": zone_payloads,
+        "devices": devices_payload,
     }
 
 @app.get(f"{API}/sites/{{site_id}}/alerts")

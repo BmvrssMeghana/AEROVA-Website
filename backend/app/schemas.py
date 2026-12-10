@@ -57,6 +57,7 @@ class ZoneCreate(BaseModel):
     centroid_lon: float | None = Field(default=None, ge=-180, le=180)
     risk_level: str | None = None
     area_sq_m: float | None = Field(default=None, gt=0)
+    boundary_geojson: dict[str, Any] | None = None
 
 class DeviceProvision(BaseModel):
     site_id: str
@@ -64,15 +65,17 @@ class DeviceProvision(BaseModel):
     device_uid: str = Field(min_length=3, max_length=80)
     name: str = Field(min_length=2, max_length=180)
     device_type: str = Field(min_length=2, max_length=80)
-    source_type: Literal["PHYSICAL"]
-    scope: str | None = None
+    source_type: Literal["PHYSICAL", "SIMULATION", "MANUAL"] = "PHYSICAL"
+    scope: str | None = "ZONE"
     manufacturer: str | None = None
     model: str | None = None
     firmware: str | None = None
     protocol: str | None = None
+    calibration_due: date | None = None
     latitude: float | None = Field(default=None, ge=-90, le=90)
     longitude: float | None = Field(default=None, ge=-180, le=180)
     metrics: list[str] = Field(default_factory=list)
+    metadata: dict[str, Any] | None = None
 
 class Telemetry(BaseModel):
     schema_version: str = "1.0"

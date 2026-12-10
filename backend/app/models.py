@@ -27,8 +27,14 @@ for reflected_table in Base.metadata.tables.values():
     for column in reflected_table.columns:
         if column.type.__class__.__name__ == "UUID":
             column.type = Uuid(as_uuid=False)
-            if column.primary_key and column.default is None and column.server_default is None:
-                column.default = ColumnDefault(uid)
+        if (
+            column.primary_key
+            and column.name == "id"
+            and column.default is None
+            and column.server_default is None
+            and (column.type.__class__.__name__ == "UUID" or isinstance(column.type, String))
+        ):
+            column.default = ColumnDefault(uid)
 
 
 def table(name):
