@@ -13,6 +13,7 @@ import { AdminConsole, CustomerConsole, DriverApp, InvitationActivation, SiteWat
 import SiteViewer from './SiteViewer.jsx';
 import SiteManagement from './SiteManagement.jsx';
 import CustomerProjectTwin from './CustomerProjectTwin.jsx';
+import AerovaHome from './AerovaHome.jsx';
 
 const API = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://localhost:8000' : '');
 const EMPTY_LIST = [];
@@ -87,12 +88,12 @@ function Empty({ icon: Icon = Activity, title = 'No data available', body = 'Con
   );
 }
 
-function PublicSite({ go }) {
+function LegacyPublicSite({ go }) {
   const [sent, setSent] = useState(false);
   const [sending, setSending] = useState(false);
   const [formError, setFormError] = useState('');
   const solutions = [
-    ['air', 'Real-Time Dust Monitoring', 'Tracks PM2.5 and PM10, along with temperature, humidity, wind speed and direction, soil moisture, and other environmental parameters.', '10s Micro-Intervals', 'orange'],
+    ['air', 'Real-Time Dust Monitoring', 'Tracks PM2.5 and PM10, along with temperature, humidity, wind speed and direction, soil moisture, and other environmental parameters.', '30s Micro-Intervals', 'orange'],
     ['layers', 'Smart Site Mapping', 'Uses a site layout and map to show construction zones, sensor locations, dust hotspots, workers, equipment, and affected areas.', 'CAD & GIS Overlay', 'teal'],
     ['travel_explore', 'Dust Source Identification', 'Helps identify potential sources such as excavation, demolition, material handling, cutting, and heavy vehicle movement.', 'Activity Correlation', 'orange'],
     ['trending_up', 'Risk Prediction', 'Estimates how dust risk may change and spread based on pollution levels, wind conditions, site activity, and environmental factors.', 'Downwind Forecast', 'teal'],
@@ -507,6 +508,61 @@ const AUTH_GALLERY = [
   ],
 ];
 
+function PublicSite({ go }) {
+  const [sent, setSent] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [formError, setFormError] = useState('');
+  const solutions = [
+    ['air', 'Real-Time Dust Monitoring', 'Tracks PM2.5 and PM10, along with temperature, humidity, wind speed and direction, soil moisture, and other environmental parameters.', '10s Micro-Intervals'],
+    ['layers', 'Smart Site Mapping', 'Uses a site layout and map to show construction zones, sensor locations, dust hotspots, workers, equipment, and affected areas.', 'CAD & GIS Overlay'],
+    ['travel_explore', 'Dust Source Identification', 'Helps identify potential sources such as excavation, demolition, material handling, cutting, and heavy vehicle movement.', 'Activity Correlation'],
+    ['trending_up', 'Risk Prediction', 'Estimates how dust risk may change and spread based on pollution levels, wind conditions, site activity, and environmental factors.', 'Downwind Forecast'],
+    ['crisis_alert', 'Targeted Interventions', 'Recommends appropriate actions such as localized misting, road sweeping, and source-level dust suppression.', 'Automated Dispatch'],
+    ['water_drop', 'Water & Tanker Optimization', 'Considers soil moisture, dust levels, rainfall, and tank levels to avoid unnecessary watering, coordinating replenishment and drivers.', 'Resource Conservation'],
+    ['engineering', 'Worker & Equipment Awareness', 'Tracks relevant worker presence, vehicle movement, and equipment activity to support comprehensive site-level monitoring.', 'Fleet & Crew Safety'],
+    ['assignment_turned_in', 'Alerts & Reports', 'Provides notifications, historical trends, intervention records, and reports to support operational decisions and environmental compliance.', 'Audited Compliance'],
+  ];
+
+  async function submitPilotRequest(event) {
+    event.preventDefault();
+    setSending(true);
+    setFormError('');
+    const formData = new FormData(event.currentTarget);
+    const body = {
+      name: formData.get('name'),
+      email: formData.get('email'),
+      location: formData.get('location'),
+      message: formData.get('message'),
+      consented: formData.get('consented') === 'on',
+    };
+    try {
+      const response = await fetch(`${API}/api/v1/demo-requests`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || 'Unable to submit the site assessment request');
+      setSent(true);
+    } catch (error) {
+      setFormError(error.message === 'Failed to fetch' ? 'AEROVA API is offline.' : error.message);
+    } finally {
+      setSending(false);
+    }
+  }
+
+  return (
+    <AerovaHome
+      go={go}
+      solutions={solutions}
+      submitPilotRequest={submitPilotRequest}
+      sent={sent}
+      sending={sending}
+      formError={formError}
+    />
+  );
+}
+
 function AuthPage({ mode, go, onAuth }) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -559,6 +615,7 @@ function AuthPage({ mode, go, onAuth }) {
             <div className="aerova-auth-heading">
               <span>{signup ? 'GET STARTED' : 'WELCOME BACK'}</span>
               <h1>{signup ? 'Create your account' : 'Sign in to AEROVA'}</h1>
+
               <p>{signup ? 'Create an organization workspace for your construction team.' : 'Continue to your authorized organization and sites.'}</p>
             </div>
             <form className="aerova-auth-form" onSubmit={submit}>
