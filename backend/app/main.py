@@ -26,6 +26,7 @@ app.add_middleware(CORSMiddleware, allow_origins=allowed_origins, allow_origin_r
 API = "/api/v1"
 UPLOAD_ROOT = Path(os.getenv("AEROVA_UPLOAD_DIR", "./private_uploads")).resolve()
 DB_TABLE_PREFIX = f"{DB_SCHEMA}." if engine.dialect.name == "postgresql" else ""
+DEVICE_ONLINE_WINDOW = timedelta(minutes=15)
 ROLES_ADMIN = {"CUSTOMER_MANAGER"}
 ROLES_MANAGE = {"CUSTOMER_MANAGER"}
 ROLES_OPERATOR = {"CUSTOMER_MANAGER", "SITE_MANAGER"}
@@ -1477,13 +1478,33 @@ def compute_device_status(db: Session, d: Device, wokwi_status: dict[str, Any] |
         return "NO DATA", None
 
     age_seconds = max(0.0, (now() - latest_ts).total_seconds())
-    # Active reporting interval: 15 minutes (or 2 minutes for live Wokwi push which updates Device.last_seen_at)
-    if age_seconds <= 900:
+    if age_seconds <= DEVICE_ONLINE_WINDOW.total_seconds():
         return "ONLINE", latest_ts
     # Stale: previously reported, older than expected update interval (15m - 24h)
     if age_seconds <= 86400:
         return "STALE", latest_ts
     return "OFFLINE", latest_ts
+
+
+def count_connected_devices(db: Session, site_id: str | None = None, device_id: str | None = None) -> int:
+    cutoff = now() - DEVICE_ONLINE_WINDOW
+    recent_readings = db.query(SensorReading.device_id).filter(SensorReading.observed_at >= cutoff)
+    recent_events = db.query(TelemetryEvent.device_id).filter(TelemetryEvent.received_at >= cutoff)
+    query = db.query(func.count(Device.id)).filter(
+        Device.enabled.is_(True),
+        func.upper(func.coalesce(Device.status, "")) != "ERROR",
+        func.upper(func.coalesce(Device.status, "")) != "DISABLED",
+        or_(
+            Device.last_seen_at >= cutoff,
+            Device.id.in_(recent_readings),
+            Device.id.in_(recent_events),
+        ),
+    )
+    if site_id:
+        query = query.filter(Device.site_id == site_id)
+    if device_id:
+        query = query.filter(Device.id == device_id)
+    return query.scalar() or 0
 
 
 @app.get(f"{API}/sites/{{site_id}}/devices")
@@ -1820,9 +1841,7 @@ def overview(site_id: str, range: str = "24 hours", source: str | None = None, z
         )
         latest = reading_rows[-1] if reading_rows else None
     risk=site_risk_compute(site,zones,db); alerts=db.query(Alert).filter_by(site_id=site.id,status="ACTIVE").count()
-    fresh_q=db.query(Device).filter_by(site_id=site.id,enabled=True).filter(Device.last_seen_at >= now()-timedelta(seconds=60))
-    if selected_device: fresh_q=fresh_q.filter_by(id=selected_device.id)
-    fresh=fresh_q.count()
+    fresh = count_connected_devices(db, site_id=site.id, device_id=selected_device.id if selected_device else None)
     since = None if range.lower() in ("all", "") else now()-timedelta(days=1 if range in ("24 hours","Today") else 7 if range=="7 days" else 30)
     event_q=db.query(TelemetryEvent).filter(TelemetryEvent.site_id==site.id)
     if since: event_q=event_q.filter(TelemetryEvent.received_at>=since)
@@ -2258,10 +2277,7 @@ def platform_overview(user:User=Depends(current_user),db:Session=Depends(get_db)
         "ORDER BY verification_source"
     )).mappings().all()
     total_devices = db.query(Device).filter(Device.enabled.is_(True)).count()
-    connected_devices = db.query(Device).filter(
-        Device.enabled.is_(True),
-        Device.last_seen_at >= now()-timedelta(seconds=60),
-    ).count()
+    connected_devices = count_connected_devices(db)
     healthy_services = get_scalar(
         f"SELECT COUNT(*) FROM {DB_TABLE_PREFIX}platform_service_health "
         "WHERE UPPER(status) IN ('OK','HEALTHY','OPERATIONAL','UP')"
@@ -2789,7 +2805,7 @@ def update_platform_ai_config(body: dict[str, Any], user: User = Depends(current
 @app.get(f"{API}/platform/health")
 def platform_health(user:User=Depends(current_user),db:Session=Depends(get_db)):
     require_platform_admin(db,user)
-    total=db.query(Device).filter_by(enabled=True).count();connected=db.query(Device).filter(Device.enabled==True,Device.last_seen_at>=now()-timedelta(seconds=60)).count()
+    total=db.query(Device).filter_by(enabled=True).count();connected=count_connected_devices(db)
     fresh_events=db.query(TelemetryEvent).filter(
         TelemetryEvent.received_at>=now()-timedelta(minutes=5)
     ).count()

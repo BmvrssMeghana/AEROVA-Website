@@ -22,6 +22,11 @@
 }
 
 .role-sidebar {
+  position: sticky;
+  top: 0;
+  align-self: start;
+  height: 100vh;
+  overflow-y: auto;
   background: #183e3b;
   color: #f9f7f2;
   padding: 24px 16px;
@@ -54,6 +59,25 @@
   font-weight: 800;
 }
 
+.role-brand img,
+.driver-brand img {
+  width: 92px;
+  height: 34px;
+  object-fit: contain;
+  object-position: left center;
+}
+
+.role-brand span,
+.driver-brand b {
+  width: auto;
+  height: auto;
+  display: inline;
+  border-radius: 0;
+  background: none;
+  color: inherit;
+  letter-spacing: 0.08em;
+}
+
 .role-identity {
   padding: 14px 12px;
   border: 1px solid rgba(255, 255, 255, 0.15);
@@ -75,8 +99,14 @@
 }
 
 .role-sidebar nav {
+  min-height: 0;
+  flex: 1;
   display: grid;
+  grid-auto-rows: max-content;
+  align-content: start;
+  justify-content: start;
   gap: 6px;
+  overflow-y: auto;
 }
 
 .role-sidebar nav button,
@@ -104,6 +134,7 @@
 }
 
 .role-logout {
+  flex: none;
   margin-top: auto;
   border-top: 1px solid rgba(255, 255, 255, 0.15);
   border-radius: 0;
@@ -122,6 +153,8 @@
 }
 
 .role-header {
+  position: relative;
+  z-index: 20;
   height: 72px;
   background: var(--card-bg);
   border-bottom: 1px solid var(--border-line);
@@ -192,12 +225,21 @@
   cursor: pointer;
 }
 
+.role-user-chip:hover,
+.role-user-chip:focus-visible {
+  background: #c9e0d7;
+  outline: 2px solid rgba(30, 105, 100, 0.25);
+  outline-offset: 2px;
+}
+
 .profile-dropdown {
   position: absolute;
   top: calc(100% + 8px);
   right: 0;
   z-index: 60;
-  width: 240px;
+  width: min(300px, calc(100vw - 32px));
+  max-height: min(420px, calc(100vh - 88px));
+  overflow-y: auto;
   background: var(--card-bg);
   border: 1px solid var(--border-line);
   border-radius: 12px;
@@ -208,6 +250,7 @@
 }
 
 .profile-dropdown-head {
+  min-width: 0;
   padding: 10px 12px;
   border-bottom: 1px solid var(--border-line);
   display: grid;
@@ -215,17 +258,22 @@
 }
 
 .profile-dropdown-head b {
+  overflow-wrap: anywhere;
   font-size: 15px;
   color: var(--text-main);
 }
 
 .profile-dropdown-head small {
+  overflow-wrap: anywhere;
   font-size: 13px;
   color: var(--text-muted);
 }
 
 .profile-role-tag {
-  display: inline-block;
+  display: inline-flex;
+  width: fit-content;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   margin-top: 4px;
   padding: 2px 8px;
   border-radius: 6px;
@@ -257,6 +305,10 @@
 
 .profile-dropdown .logout-btn {
   color: #c0392b;
+}
+
+.profile-dropdown .logout-btn:hover {
+  background: #fff0ed;
 }
 
 .role-content {
@@ -887,6 +939,8 @@
 }
 
 .driver-header {
+  position: relative;
+  z-index: 20;
   height: 64px;
   background: #183e3b;
   color: #ffffff;
@@ -1272,6 +1326,9 @@
     display: block;
   }
   .role-sidebar {
+    position: static;
+    height: auto;
+    overflow: visible;
     padding: 14px;
     gap: 12px;
   }

@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity, AlertCircle, ArrowLeft, ArrowRight, Bell, Building2, CheckCircle2,
   ClipboardList, Droplets, Gauge, LogOut, MapPin, Plus, Radio,
   Search, Users, Waves, Eye, ShieldAlert, Settings2
 } from 'lucide-react';
 import './RoleDashboards.css';
+import logo from '../Logo.png';
 
 const API = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://localhost:8000' : '');
 const headers = token => ({ Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' });
@@ -85,13 +86,30 @@ function RoleShell({
   title, user, nav, active, setActive, onLogout, children, back, token, onResult, alerts, onAlerts
 }) {
   const [profileOpen, setProfileOpen] = useState(false);
+  const profileRef = useRef(null);
   const activeAlertsCount = (alerts || []).filter(a => a.status === 'ACTIVE').length;
+
+  useEffect(() => {
+    if (!profileOpen) return undefined;
+    const closeOnOutsideClick = event => {
+      if (profileRef.current && !profileRef.current.contains(event.target)) setProfileOpen(false);
+    };
+    const closeOnEscape = event => {
+      if (event.key === 'Escape') setProfileOpen(false);
+    };
+    document.addEventListener('pointerdown', closeOnOutsideClick);
+    document.addEventListener('keydown', closeOnEscape);
+    return () => {
+      document.removeEventListener('pointerdown', closeOnOutsideClick);
+      document.removeEventListener('keydown', closeOnEscape);
+    };
+  }, [profileOpen]);
 
   return (
     <div className="role-shell">
       <aside className="role-sidebar">
         <a className="role-brand" href="#home">
-          <span>A</span>AEROVA
+          <span>AEROVA</span>
         </a>
         {back && (
           <button className="role-back" onClick={back}>
@@ -130,24 +148,25 @@ function RoleShell({
                 {activeAlertsCount > 0 && <i>{activeAlertsCount}</i>}
               </button>
             )}
-            <div className="role-user-menu-wrap">
+            <div className="role-user-menu-wrap" ref={profileRef}>
               <button
                 className="role-user-chip"
-                onClick={() => setProfileOpen(!profileOpen)}
+                onClick={() => setProfileOpen(open => !open)}
                 title={user.full_name}
+                aria-label="Open profile menu"
+                aria-expanded={profileOpen}
+                type="button"
               >
                 {user.full_name?.slice(0, 1) || 'A'}
               </button>
               {profileOpen && (
                 <div className="profile-dropdown">
                   <div className="profile-dropdown-head">
-                    <b>{user.full_name}</b>
-                    <small>{user.email}</small>
+                    <b>{user.full_name || 'Account'}</b>
+                    <small>{user.email || 'Email unavailable'}</small>
                     <span className="profile-role-tag">{user.role.replaceAll('_', ' ')}</span>
+                    <small>Organization: {user.company_name || 'N/A'}</small>
                   </div>
-                  <button onClick={() => { setProfileOpen(false); alert(`Account: ${user.email}\nRole: ${user.role}\nOrganization: ${user.company_name || 'N/A'}`); }}>
-                    <Settings2 size={15} /> Account details
-                  </button>
                   <button className="logout-btn" onClick={() => { setProfileOpen(false); onLogout(); }}>
                     <LogOut size={15} /> Sign out
                   </button>
@@ -1734,6 +1753,7 @@ function DriverRouteMap({ driverPos, destLat, destLon, distanceMeters, status })
 export function DriverApp({ token, user, onLogout }) {
   const [data, setData] = useState({ availability: 'INACTIVE', offers: [], tasks: [] });
   const [tab, setTab] = useState('home');
+  const [profileOpen, setProfileOpen] = useState(false);
   const [error, setError] = useState('');
   const [sprinklerError, setSprinklerError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -1744,6 +1764,23 @@ export function DriverApp({ token, user, onLogout }) {
   const [autoAttemptedFor, setAutoAttemptedFor] = useState(null);
   const [reportLitresModal, setReportLitresModal] = useState(null);
   const [reportProblemModal, setReportProblemModal] = useState(null);
+  const profileRef = useRef(null);
+
+  useEffect(() => {
+    if (!profileOpen) return undefined;
+    const closeOnOutsideClick = event => {
+      if (profileRef.current && !profileRef.current.contains(event.target)) setProfileOpen(false);
+    };
+    const closeOnEscape = event => {
+      if (event.key === 'Escape') setProfileOpen(false);
+    };
+    document.addEventListener('pointerdown', closeOnOutsideClick);
+    document.addEventListener('keydown', closeOnEscape);
+    return () => {
+      document.removeEventListener('pointerdown', closeOnOutsideClick);
+      document.removeEventListener('keydown', closeOnEscape);
+    };
+  }, [profileOpen]);
 
   const load = useCallback(async () => {
     try {
@@ -1871,11 +1908,34 @@ export function DriverApp({ token, user, onLogout }) {
     <div className="driver-app">
       <header className="driver-header">
         <span className="driver-brand">
-          <b>A</b> AEROVA Driver
+          <img src={logo} alt="" />
+          <b>AEROVA Driver</b>
         </span>
-        <button className="driver-logout-btn" onClick={onLogout} title="Sign out">
-          <LogOut size={20} />
-        </button>
+        <div className="role-user-menu-wrap" ref={profileRef}>
+          <button
+            className="role-user-chip"
+            onClick={() => setProfileOpen(open => !open)}
+            title={user.full_name}
+            aria-label="Open profile menu"
+            aria-expanded={profileOpen}
+            type="button"
+          >
+            {user.full_name?.slice(0, 1) || 'A'}
+          </button>
+          {profileOpen && (
+            <div className="profile-dropdown">
+              <div className="profile-dropdown-head">
+                <b>{user.full_name || 'Account'}</b>
+                <small>{user.email || 'Email unavailable'}</small>
+                <span className="profile-role-tag">{user.role?.replaceAll('_', ' ') || 'WATER DRIVER'}</span>
+                <small>Organization: {user.company_name || 'N/A'}</small>
+              </div>
+              <button className="logout-btn" onClick={() => { setProfileOpen(false); onLogout(); }}>
+                <LogOut size={15} /> Sign out
+              </button>
+            </div>
+          )}
+        </div>
       </header>
 
       <main className="driver-content">
@@ -2241,7 +2301,7 @@ export function InvitationActivation({ onAuth }) {
   return (
     <div className="invite-activation">
       <form onSubmit={submit}>
-        <a className="role-brand" href="/"><span>A</span>AEROVA</a>
+        <a className="role-brand" href="/"><img src={logo} alt="" /><span>AEROVA</span></a>
         <h1>Activate your account</h1>
         <p>Set up your AEROVA access from the invitation link.</p>
         <label>Full name<input name="name" autoComplete="name" required minLength="2" /></label>

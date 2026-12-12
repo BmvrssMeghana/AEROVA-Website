@@ -14,6 +14,7 @@ import SiteViewer from './SiteViewer.jsx';
 import SiteManagement from './SiteManagement.jsx';
 import CustomerProjectTwin from './CustomerProjectTwin.jsx';
 import AerovaHome from './AerovaHome.jsx';
+import logo from '../Logo.png';
 
 const API = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://localhost:8000' : '');
 const EMPTY_LIST = [];
@@ -37,7 +38,8 @@ const TITLES = {
 function Brand({ onClick, inverse = false }) {
   return (
     <button className={`brand ${inverse ? 'brand-inverse' : ''}`} onClick={onClick}>
-      <span><Wind size={18} /></span>AEROVA
+      <img src={logo} alt="" />
+      <span>AEROVA</span>
     </button>
   );
 }
@@ -615,7 +617,6 @@ function AuthPage({ mode, go, onAuth }) {
             <div className="aerova-auth-heading">
               <span>{signup ? 'GET STARTED' : 'WELCOME BACK'}</span>
               <h1>{signup ? 'Create your account' : 'Sign in to AEROVA'}</h1>
-
               <p>{signup ? 'Create an organization workspace for your construction team.' : 'Continue to your authorized organization and sites.'}</p>
             </div>
             <form className="aerova-auth-form" onSubmit={submit}>
@@ -1392,8 +1393,14 @@ export default function App() {
               {activeAlertsCount > 0 && <i className="bell-badge">{activeAlertsCount}</i>}
             </button>
 
-            <div style={{ position: 'relative' }} ref={profileRef}>
-              <button className="avatar" onClick={() => setProfileOpen(!profileOpen)}>
+            <div className="profile-menu-wrap" ref={profileRef}>
+              <button
+                className="avatar"
+                onClick={() => setProfileOpen(open => !open)}
+                aria-label="Open profile menu"
+                aria-expanded={profileOpen}
+                type="button"
+              >
                 {user?.full_name?.split(' ').map(n => n[0]).slice(0, 2).join('') || 'SM'}
               </button>
               {profileOpen && (
