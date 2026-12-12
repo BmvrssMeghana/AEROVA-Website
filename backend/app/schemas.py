@@ -145,6 +145,8 @@ class WaterTaskOfferCreate(BaseModel):
 class WaterTaskTransition(BaseModel):
     note: str | None = Field(default=None, max_length=1000)
     litres_reported: float | None = Field(default=None, ge=0, le=100000)
+    driver_lat: float | None = Field(default=None, ge=-90, le=90)
+    driver_lon: float | None = Field(default=None, ge=-180, le=180)
 
 class SiteAssignments(BaseModel):
     site_ids: list[str] = Field(min_length=1, max_length=100)

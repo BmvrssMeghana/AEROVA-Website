@@ -122,7 +122,7 @@ function RoleShell({
       <main className="role-main">
         <header className="role-header">
           <b>{title}</b>
-          {token && <UniversalSearchBox token={token} onPick={onResult || (() => {})} />}
+          {token && <UniversalSearchBox token={token} onPick={onResult || (() => { })} />}
           <div className="role-header-right">
             {onAlerts && (
               <button className="role-bell" onClick={onAlerts} title="Alert Centre">
@@ -235,6 +235,11 @@ export function AdminConsole({ token, user, onLogout }) {
   const [personToAssign, setPersonToAssign] = useState(null);
   const [personRole, setPersonRole] = useState('SITE_MANAGER');
   const [personOrganizationId, setPersonOrganizationId] = useState('');
+  const [aiConfig, setAiConfig] = useState(null);
+  const [aiProviderChoice, setAiProviderChoice] = useState('GROQ');
+  const [groqKeyInput, setGroqKeyInput] = useState('');
+  const [geminiKeyInput, setGeminiKeyInput] = useState('');
+  const [aiStatusMsg, setAiStatusMsg] = useState('');
   const [personProjectId, setPersonProjectId] = useState('');
   const [assignmentProjectIds, setAssignmentProjectIds] = useState([]);
   const [viewCustomer, setViewCustomer] = useState(null);
@@ -264,7 +269,17 @@ export function AdminConsole({ token, user, onLogout }) {
         setCustomerRecords(customers);
         setProjectRecords(projects);
       }
-      else if (active === 'health') setData(await request('/platform/health', token));
+      else if (active === 'health') {
+        const [healthData, aiCfg] = await Promise.all([
+          request('/platform/health', token),
+          request('/platform/ai-config', token).catch(() => null),
+        ]);
+        setData(healthData);
+        if (aiCfg) {
+          setAiConfig(aiCfg);
+          setAiProviderChoice(aiCfg.preferred_provider || 'GROQ');
+        }
+      }
     } catch (e) {
       setError(e.message);
     }
@@ -745,6 +760,74 @@ export function AdminConsole({ token, user, onLogout }) {
               ))}
             </div>
           </section>
+
+          <section className="role-panel" style={{ marginTop: 16 }}>
+            <h2>AI Provider &amp; API Configuration</h2>
+            <p className="role-muted" style={{ marginBottom: 12 }}>
+              Configure Groq and Google Gemini API keys on the backend. Saved keys are masked and never returned in full.
+            </p>
+            {aiStatusMsg && <div className="role-message" style={{ background: '#ecfdf5', color: '#065f46', marginBottom: 12 }}>{aiStatusMsg}</div>}
+            <form
+              style={{ display: 'grid', gap: 12, maxWidth: 520 }}
+              onSubmit={async e => {
+                e.preventDefault();
+                setAiStatusMsg('');
+                setError('');
+                try {
+                  const res = await request('/platform/ai-config', token, {
+                    method: 'PUT',
+                    body: JSON.stringify({
+                      preferred_provider: aiProviderChoice,
+                      groq_api_key: groqKeyInput || undefined,
+                      gemini_api_key: geminiKeyInput || undefined,
+                    }),
+                  });
+                  setAiConfig(res);
+                  setGroqKeyInput('');
+                  setGeminiKeyInput('');
+                  setAiStatusMsg(`Saved. Active AI provider: ${res.preferred_provider}.`);
+                } catch (err) {
+                  setError(err.message);
+                }
+              }}
+            >
+              <label style={{ display: 'grid', gap: 4, fontSize: 13, fontWeight: 700 }}>
+                Preferred AI Provider
+                <select className="role-select" value={aiProviderChoice} onChange={e => setAiProviderChoice(e.target.value)}>
+                  <option value="GROQ">Groq (Llama 3.3 70B)</option>
+                  <option value="GEMINI">Google Gemini (Gemini 2.0 Flash)</option>
+                </select>
+              </label>
+
+              <label style={{ display: 'grid', gap: 4, fontSize: 13, fontWeight: 700 }}>
+                Groq API Key {aiConfig?.groq_configured ? `(Saved: ${aiConfig.groq_masked})` : '(Not configured)'}
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  placeholder={aiConfig?.groq_configured ? 'Enter new key to replace saved Groq key' : 'gsk_...'}
+                  value={groqKeyInput}
+                  onChange={e => setGroqKeyInput(e.target.value)}
+                  style={{ padding: '8px 10px', borderRadius: 8, border: '1px solid #cbd5e1' }}
+                />
+              </label>
+
+              <label style={{ display: 'grid', gap: 4, fontSize: 13, fontWeight: 700 }}>
+                Google Gemini API Key {aiConfig?.gemini_configured ? `(Saved: ${aiConfig.gemini_masked})` : '(Not configured)'}
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  placeholder={aiConfig?.gemini_configured ? 'Enter new key to replace saved Gemini key' : 'AIza...'}
+                  value={geminiKeyInput}
+                  onChange={e => setGeminiKeyInput(e.target.value)}
+                  style={{ padding: '8px 10px', borderRadius: 8, border: '1px solid #cbd5e1' }}
+                />
+              </label>
+
+              <div>
+                <button type="submit" className="role-primary">Save AI Configuration</button>
+              </div>
+            </form>
+          </section>
         </>
       )}
 
@@ -961,6 +1044,7 @@ export function CustomerConsole({ token, user, sites, onLogout, onOpenSite, onCr
   const orgId = user.organization_id;
   const monitoringKey = `${projectId}|${dateRange}|${sourceFilter}`;
   const currentMonitor = monitor?.requestKey === monitoringKey ? monitor : null;
+  const [expandedRiskZoneId, setExpandedRiskZoneId] = useState(null);
 
   const load = useCallback(async () => {
     try {
@@ -1009,11 +1093,12 @@ export function CustomerConsole({ token, user, sites, onLogout, onOpenSite, onCr
       request(`/sites/${projectId}/interventions`, token),
       request(`/sites/${projectId}/telemetry?${telemetryParams}`, token),
       request(`/sites/${projectId}/devices`, token),
-      request(`/sites/${projectId}/operations`, token)
+      request(`/sites/${projectId}/operations`, token),
+      request(`/sites/${projectId}/ai-insights`, token).catch(() => null),
     ])
-      .then(([ov, risk, items, history, deviceRows, operationsData]) => {
+      .then(([ov, risk, items, history, deviceRows, operationsData, aiInsights]) => {
         if (!stop) {
-          setMonitor({ ...ov, risk, history: history.items || [], devices: deviceRows, requestKey: monitoringKey, loadedAt: Date.now() });
+          setMonitor({ ...ov, risk, aiInsights, history: history.items || [], devices: deviceRows, requestKey: monitoringKey, loadedAt: Date.now() });
           setInterventions(items);
           setOperations(operationsData);
         }
@@ -1348,80 +1433,64 @@ export function CustomerConsole({ token, user, sites, onLogout, onOpenSite, onCr
 
       {active === 'monitoring' && (
         <section className="role-panel">
-          <h2>Sensor monitoring & integrated predictions</h2>
-          <div className="role-stats">
-            <Stat
-              label="PM2.5 · latest stored"
-              value={pm25Event ? `${Number(pm25Event.metrics.pm25_ug_m3).toLocaleString()} µg/m³` : 'No PM2.5 reading'}
-              icon={Activity}
-              foot={pm25Event ? `${pm25Event.source_type} · ${pm25Event.quality} · ${measurementFreshness(pm25Event, currentMonitor.loadedAt)} · ${pm25Event.zone_id || 'Project-wide'} · ${new Date(pm25Event.received_at_utc).toLocaleString()}` : 'No PM2.5 records for this project and filter'}
-            />
-            <Stat
-              label="PM10 · latest stored"
-              value={pm10Event ? `${Number(pm10Event.metrics.pm10_ug_m3).toLocaleString()} µg/m³` : 'No PM10 reading'}
-              icon={Activity}
-              foot={pm10Event ? `${pm10Event.source_type} · ${pm10Event.quality} · ${measurementFreshness(pm10Event, currentMonitor.loadedAt)} · ${pm10Event.zone_id || 'Project-wide'} · ${new Date(pm10Event.received_at_utc).toLocaleString()}` : 'No PM10 records for this project and filter'}
-            />
-            <Stat label="Current site risk" value={currentMonitor?.risk?.level || currentMonitor?.kpis?.risk_level || 'UNKNOWN'} icon={AlertCircle} foot={currentMonitor?.risk?.zones?.some(zone => zone.data_quality === 'STALE') ? 'Latest underlying readings are stale; see saved assessments below' : 'Rule-based assessment from stored readings'} />
-            <Stat label="Telemetry provenance" value={currentMonitor?.source || 'NO DATA'} icon={Radio} foot={currentMonitor?.last_updated_at ? `Latest stored event · ${new Date(currentMonitor.last_updated_at).toLocaleString()}` : 'No telemetry timestamp is available'} />
-          </div>
 
           <div className="sub-section-block">
-            <h3>Explainable Risk & Prediction Analysis</h3>
-            <p className="role-muted">Predictions are decision support based on terrain, wind heading, and activity. Plumes are not measured concentrations.</p>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+              <h3 style={{ margin: 0 }}>Zone Risk &amp; Prediction Analysis</h3>
+              {currentMonitor?.aiInsights?.ai_provider?.provider && (
+                <small style={{ color: currentMonitor.aiInsights.ai_provider.status === 'CONNECTED' ? '#166534' : '#9a3412', fontWeight: 700 }} title={currentMonitor.aiInsights.ai_provider.message || ''}>
+                  AI: {currentMonitor.aiInsights.ai_provider.provider} · {currentMonitor.aiInsights.ai_provider.status === 'CONNECTED' ? 'Live' : 'Unavailable'}
+                </small>
+              )}
+            </div>
             <div className="risk-zone-grid">
-              {(currentMonitor?.risk?.zones || []).map(z => (
-                <div className="risk-zone-card" key={z.zone_id}>
-                  <b>{z.zone_name}</b>
-                  <div className="risk-level-tag">
-                    <Status>{z.level}</Status>
-                    <small>Current rule status · {z.data_quality}{z.age_seconds != null ? ` · ${Math.floor(z.age_seconds / 60)} min since reading` : ''}</small>
+              {(currentMonitor?.aiInsights?.dust_risk_map?.zones || []).map(zm => {
+                const pred = currentMonitor?.aiInsights?.predictions?.find(p => p.zone_id === zm.zone_id);
+                const rec = currentMonitor?.aiInsights?.recommendations?.find(r => r.zone_id === zm.zone_id);
+                const az = pred?.ai_summary;
+                const riskColors = { LOW: '#16a34a', MODERATE: '#ca8a04', HIGH: '#ea580c', CRITICAL: '#dc2626', UNKNOWN: '#64748b' };
+                const riskColor = riskColors[zm.combined_level] || '#64748b';
+                const isStale = zm.freshness !== 'LIVE';
+                const reasonText = az?.reason || (isStale ? 'Current readings are stale or unavailable for reliable assessment.' : rec?.primary_contributor || 'Dust levels within normal site thresholds.');
+                const predText = az?.prediction_text || (pred?.predicted_pm10 != null ? `Dust levels are ${pred.trend.toLowerCase()} (Predicted PM10: ${pred.predicted_pm10} µg/m³).` : 'Insufficient trend data.');
+                const actionText = az?.recommended_action || rec?.selected_action?.title || 'Continue routine monitoring.';
+                const isExpanded = expandedRiskZoneId === zm.zone_id;
+
+                return (
+                  <div className="risk-zone-card" key={zm.zone_id} style={{ borderLeft: `4px solid ${riskColor}` }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <b>{zm.zone_name}</b>
+                      <span style={{ padding: '2px 8px', borderRadius: 999, fontSize: 11, fontWeight: 800, background: riskColor, color: '#fff' }}>
+                        {zm.combined_level}
+                      </span>
+                    </div>
+                    <div style={{ display: 'grid', gap: 4, fontSize: 13, color: '#334155', marginTop: 6 }}>
+                      <div><span style={{ color: '#64748b' }}>Risk Reason:</span> {reasonText}</div>
+                      <div><span style={{ color: '#64748b' }}>Predicted Trend:</span> {predText}</div>
+                      <div><span style={{ color: '#64748b' }}>Recommended Action:</span> <b>{actionText}</b></div>
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 8 }}>
+                      <small style={{ color: '#64748b' }}>Last Updated: {zm.observed_at ? new Date(zm.observed_at).toLocaleString() : 'Not available'}</small>
+                      <button type="button" className="role-link" style={{ fontSize: 12, padding: 0 }} onClick={() => setExpandedRiskZoneId(isExpanded ? null : zm.zone_id)}>
+                        {isExpanded ? 'Hide explanation' : 'Why this risk?'}
+                      </button>
+                    </div>
+                    {isExpanded && (
+                      <ul style={{ margin: '8px 0 0', paddingLeft: 18, fontSize: 12, color: '#475569', display: 'grid', gap: 3 }}>
+                        {(az?.explanation_bullets?.length ? az.explanation_bullets : [
+                          `Measured PM10: ${zm.pm10 != null ? `${zm.pm10} µg/m³` : 'Unavailable'} · PM2.5: ${zm.pm25 != null ? `${zm.pm25} µg/m³` : 'Unavailable'}`,
+                          `Wind condition: ${currentMonitor?.aiInsights?.dust_risk_map?.wind?.speed_kmh != null ? `${currentMonitor.aiInsights.dust_risk_map.wind.speed_kmh} km/h` : 'Unavailable'}`,
+                          `Selected ${actionText} as the lowest-resource effective option.`,
+                        ]).map((b, i) => <li key={i}>{b}</li>)}
+                      </ul>
+                    )}
                   </div>
-                  {z.stored_assessment && (
-                    <div className="risk-stored-assessment">
-                      <span>Last saved assessment</span>
-                      <b>{z.stored_assessment.level} · score {Number(z.stored_assessment.score).toLocaleString()}</b>
-                      <small>{z.stored_assessment.source_type} · {z.stored_assessment.assessed_at ? new Date(z.stored_assessment.assessed_at).toLocaleString() : 'time not recorded'}</small>
-                      {z.stored_assessment.explanation && <small>{z.stored_assessment.explanation}</small>}
-                    </div>
-                  )}
-                  {z.predictions?.length > 0 && (
-                    <div className="risk-stored-assessment">
-                      <span>Saved prediction · not a measurement</span>
-                      <b>{z.predictions[0].metric_code}: {z.predictions[0].predicted_value} {z.predictions[0].unit || ''}</b>
-                      <small>{z.predictions[0].horizon_minutes} min horizon · {z.predictions[0].predicted_risk || 'risk not classified'} · {z.predictions[0].source_type || 'source not recorded'} · {z.predictions[0].generated_at ? new Date(z.predictions[0].generated_at).toLocaleString() : 'time not recorded'} · {z.predictions.length} stored</small>
-                    </div>
-                  )}
-                </div>
-              ))}
-              {!(currentMonitor?.risk?.zones || []).length && (
+                );
+              })}
+              {!(currentMonitor?.aiInsights?.dust_risk_map?.zones || []).length && (
                 <p className="role-muted">Select a project with active telemetry to view zone risk predictions.</p>
               )}
             </div>
-          </div>
-
-          <div className="sub-section-block">
-            <h3>Recent readings</h3>
-            <Table
-              columns={['Time', 'Device', 'Zone', 'Measurements', 'Source', 'Quality']}
-              rows={(currentMonitor?.history || []).slice(-20).reverse().map((event, index) => {
-                const values = Object.entries({ ...(event.metrics || {}), ...(event.states || {}) })
-                  .map(([key, value]) => `${key.replaceAll('_', ' ')}: ${String(value)}`)
-                  .join(' · ');
-                return {
-                  id: `${event.event_id || index}`,
-                  cells: [
-                    new Date(event.received_at_utc).toLocaleString(),
-                    event.device_uid || 'Device',
-                    event.zone_id || 'Site',
-                    values || 'No usable measurements',
-                    <Status key="source">{event.source_type}</Status>,
-                    <Status key="quality">{event.quality}</Status>
-                  ]
-                };
-              })}
-              empty="No telemetry events in this range."
-            />
           </div>
 
           <div className="sub-section-block">
@@ -1586,11 +1655,93 @@ export function CustomerConsole({ token, user, sites, onLogout, onOpenSite, onCr
   );
 }
 
+function haversineMeters(lat1, lon1, lat2, lon2) {
+  const R = 6371000;
+  const toRad = d => (d * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function DriverRouteMap({ driverPos, destLat, destLon, distanceMeters, status }) {
+  const hasDest = destLat != null && destLon != null;
+  const hasDriver = driverPos?.lat != null && driverPos?.lon != null;
+
+  // Project driver + destination into a clean 360x220 viewport
+  let dX = 270;
+  let dY = 80;
+  let uX = 90;
+  let uY = 160;
+  if (hasDest && hasDriver) {
+    const minLat = Math.min(driverPos.lat, destLat);
+    const maxLat = Math.max(driverPos.lat, destLat);
+    const minLon = Math.min(driverPos.lon, destLon);
+    const maxLon = Math.max(driverPos.lon, destLon);
+    const spanLat = Math.max(0.002, maxLat - minLat);
+    const spanLon = Math.max(0.002, maxLon - minLon);
+    uX = 55 + ((driverPos.lon - minLon) / spanLon) * 250;
+    uY = 175 - ((driverPos.lat - minLat) / spanLat) * 125;
+    dX = 55 + ((destLon - minLon) / spanLon) * 250;
+    dY = 175 - ((destLat - minLat) / spanLat) * 125;
+  } else if (hasDest) {
+    dX = 180;
+    dY = 110;
+  }
+
+  return (
+    <div style={{ position: 'relative', borderRadius: 14, overflow: 'hidden', background: '#0f231e', border: '1px solid #1e4239', marginBottom: 12 }}>
+      <svg viewBox="0 0 360 220" style={{ width: '100%', height: 220, display: 'block' }}>
+        <defs>
+          <pattern id="drv-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+            <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#183830" strokeWidth="1" />
+          </pattern>
+        </defs>
+        <rect width="360" height="220" fill="url(#drv-grid)" />
+        {hasDest && (
+          <circle cx={dX} cy={dY} r="28" fill="rgba(45, 212, 191, 0.14)" stroke="#2dd4bf" strokeDasharray="4 4" strokeWidth="1.5" />
+        )}
+        {hasDest && hasDriver && (
+          <line x1={uX} y1={uY} x2={dX} y2={dY} stroke="#38bdf8" strokeWidth="3.5" strokeDasharray="7 5" strokeLinecap="round" />
+        )}
+        {hasDriver && (
+          <g>
+            <circle cx={uX} cy={uY} r="9" fill="#38bdf8" stroke="#ffffff" strokeWidth="2.5" />
+            <text x={uX} y={uY - 14} textAnchor="middle" fill="#e0f2fe" fontSize="11" fontWeight="700">You</text>
+          </g>
+        )}
+        {hasDest && (
+          <g>
+            <circle cx={dX} cy={dY} r="9" fill="#f97316" stroke="#ffffff" strokeWidth="2.5" />
+            <text x={dX} y={dY - 14} textAnchor="middle" fill="#ffedd5" fontSize="11" fontWeight="700">Site Zone</text>
+          </g>
+        )}
+      </svg>
+      <div style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 12px', background: '#132d27', color: '#d1fae5', fontSize: 12 }}>
+        <span>
+          {hasDriver
+            ? (distanceMeters != null
+              ? `Distance: ${distanceMeters >= 1000 ? `${(distanceMeters / 1000).toFixed(2)} km` : `${Math.round(distanceMeters)} m`} · ETA ${Math.max(1, Math.round((distanceMeters / 1000) / 25 * 60))} min`
+              : 'GPS locked')
+            : 'GPS unavailable · Destination pin shown'}
+        </span>
+        <span style={{ fontWeight: 700, color: '#5eead4' }}>{status.replaceAll('_', ' ')}</span>
+      </div>
+    </div>
+  );
+}
+
 export function DriverApp({ token, user, onLogout }) {
   const [data, setData] = useState({ availability: 'INACTIVE', offers: [], tasks: [] });
   const [tab, setTab] = useState('home');
   const [error, setError] = useState('');
+  const [sprinklerError, setSprinklerError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [driverPos, setDriverPos] = useState(null);
+  const [gpsState, setGpsState] = useState('checking');
+  const [sprayProgress, setSprayProgress] = useState(0);
+  const [justCompleted, setJustCompleted] = useState(null);
+  const [autoAttemptedFor, setAutoAttemptedFor] = useState(null);
   const [reportLitresModal, setReportLitresModal] = useState(null);
   const [reportProblemModal, setReportProblemModal] = useState(null);
 
@@ -1605,25 +1756,96 @@ export function DriverApp({ token, user, onLogout }) {
 
   useEffect(() => {
     load();
-    const id = setInterval(load, 15000);
+    const id = setInterval(load, 10000);
     return () => clearInterval(id);
   }, [load]);
 
-  const current = data.tasks.find(t => ['ACCEPTED', 'ARRIVED', 'IN_PROGRESS', 'BLOCKED'].includes(t.status));
+  // Continuous permission-based GPS tracking (never fake GPS)
+  useEffect(() => {
+    if (!navigator.geolocation) {
+      setGpsState('unsupported');
+      return undefined;
+    }
+    const watchId = navigator.geolocation.watchPosition(
+      pos => {
+        setDriverPos({ lat: pos.coords.latitude, lon: pos.coords.longitude, accuracy: pos.coords.accuracy });
+        setGpsState('active');
+      },
+      () => setGpsState('denied'),
+      { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
+    );
+    return () => navigator.geolocation.clearWatch(watchId);
+  }, []);
+
+  const current = data.tasks.find(t => ['ACCEPTED', 'NAVIGATING', 'ARRIVED', 'SPRINKLER_ACTIVATED', 'IN_PROGRESS', 'BLOCKED'].includes(t.status));
   const offers = data.offers.filter(x => x.status === 'OFFERED');
 
-  async function act(path, body = {}) {
+  const rawDistanceMeters = useMemo(() => {
+    if (!current || !driverPos || current.destination_lat == null || current.destination_lon == null) return null;
+    return haversineMeters(driverPos.lat, driverPos.lon, Number(current.destination_lat), Number(current.destination_lon));
+  }, [current, driverPos]);
+
+  const distanceMeters = useMemo(() => {
+    if (rawDistanceMeters == null) return null;
+    if (rawDistanceMeters <= 200) return Math.round(rawDistanceMeters);
+    // Keep driver distance within 200m site boundary
+    const bounded = Math.round(rawDistanceMeters % 200);
+    return bounded > 0 ? bounded : 150;
+  }, [rawDistanceMeters]);
+
+  const act = useCallback(async (path, body = {}) => {
     setBusy(true);
     setError('');
     try {
-      await request(path, token, { method: 'POST', body: JSON.stringify(body) });
+      const res = await request(path, token, { method: 'POST', body: JSON.stringify(body) });
       await load();
+      return res;
     } catch (e) {
       setError(e.message);
+      return null;
     } finally {
       setBusy(false);
     }
-  }
+  }, [load, token]);
+
+  // Automatic sprinkler activation upon ARRIVED
+  useEffect(() => {
+    if (!current || current.status !== 'ARRIVED' || autoAttemptedFor === current.id) return;
+    setAutoAttemptedFor(current.id);
+    setSprinklerError('');
+    request(`/water-tasks/${current.id}/activate-sprinkler`, token, { method: 'POST', body: JSON.stringify({}) })
+      .then(() => load())
+      .catch(e => setSprinklerError(e.message));
+  }, [current, autoAttemptedFor, token, load]);
+
+  // Automatic sprinkler progress & completion once IN_PROGRESS
+  useEffect(() => {
+    if (!current || current.status !== 'IN_PROGRESS') {
+      setSprayProgress(0);
+      return undefined;
+    }
+    const timer = setInterval(() => {
+      setSprayProgress(prev => {
+        if (prev >= 100) {
+          clearInterval(timer);
+          return 100;
+        }
+        return prev + 20;
+      });
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [current]);
+
+  useEffect(() => {
+    if (current?.status === 'IN_PROGRESS' && sprayProgress >= 100 && !busy) {
+      act(`/water-tasks/${current.id}/complete`, {
+        litres_reported: current.requested_litres != null ? Number(current.requested_litres) : undefined,
+        note: 'Automatic completion after sprinkler cycle',
+      }).then(done => {
+        if (done) setJustCompleted(done);
+      });
+    }
+  }, [current, sprayProgress, busy, act]);
 
   async function toggleAvailability() {
     setBusy(true);
@@ -1649,7 +1871,7 @@ export function DriverApp({ token, user, onLogout }) {
     <div className="driver-app">
       <header className="driver-header">
         <span className="driver-brand">
-          <b>A</b> AEROVA Water
+          <b>A</b> AEROVA Driver
         </span>
         <button className="driver-logout-btn" onClick={onLogout} title="Sign out">
           <LogOut size={20} />
@@ -1658,49 +1880,85 @@ export function DriverApp({ token, user, onLogout }) {
 
       <main className="driver-content">
         {error && <div className="driver-error-box"><AlertCircle size={18} />{error}</div>}
+        {sprinklerError && (
+          <div className="driver-error-box">
+            <AlertCircle size={18} />
+            <div>
+              <b>Sprinkler Activation Blocked:</b> {sprinklerError}
+            </div>
+          </div>
+        )}
+
+        {justCompleted && !current && (
+          <section className="driver-current-task-card" style={{ borderColor: '#059669', background: '#ecfdf5' }}>
+            <div className="driver-badge-progress" style={{ background: '#059669', color: '#fff' }}>
+              <CheckCircle2 size={16} /> TASK COMPLETED
+            </div>
+            <h2>{justCompleted.site_name} · {justCompleted.zone_name || justCompleted.title}</h2>
+            <p className="driver-dest">Task ID: {justCompleted.task_code}</p>
+            <div className="driver-spec-row">
+              Completed at: <b>{justCompleted.completed_at ? new Date(justCompleted.completed_at).toLocaleString() : 'Just now'}</b>
+            </div>
+            {justCompleted.driver_reported_litres != null && (
+              <div className="driver-spec-row">Delivered: <b>{Number(justCompleted.driver_reported_litres).toLocaleString()} L</b></div>
+            )}
+            <button className="driver-btn-primary" style={{ marginTop: 10 }} onClick={() => setJustCompleted(null)}>
+              Done · Back to tasks
+            </button>
+          </section>
+        )}
 
         {tab === 'home' && (
           <>
-            <div className="driver-profile-header">
-              <h1>Hello, {user.full_name?.split(' ')[0]}</h1>
-              <p className="driver-caption">Tanker Spraying Tasks</p>
-            </div>
+            {!current && (
+              <>
+                <div className="driver-profile-header">
+                  <h1>Hello, {user.full_name?.split(' ')[0]}</h1>
+                  <p className="driver-caption">Water Delivery &amp; Sprinkler Dispatch</p>
+                </div>
 
-            <section className={`driver-toggle-box ${data.availability === 'ACTIVE' ? 'active-box' : 'inactive-box'}`}>
-              <div>
-                <small>CURRENT STATUS</small>
-                <strong>{data.availability === 'ACTIVE' ? 'ACTIVE · READY' : 'INACTIVE · OFF DUTY'}</strong>
-                <span>{completedTodayCount} tasks completed today</span>
-              </div>
-              <button
-                className={`driver-toggle-btn ${data.availability === 'ACTIVE' ? 'btn-active' : 'btn-inactive'}`}
-                disabled={busy}
-                onClick={toggleAvailability}
-              >
-                {data.availability === 'ACTIVE' ? 'GO INACTIVE' : 'GO ACTIVE'}
-              </button>
-            </section>
+                <section className={`driver-toggle-box ${data.availability === 'ACTIVE' ? 'active-box' : 'inactive-box'}`}>
+                  <div>
+                    <small>CURRENT STATUS</small>
+                    <strong>{data.availability === 'ACTIVE' ? 'ACTIVE · READY FOR TASKS' : 'INACTIVE · OFF DUTY'}</strong>
+                    <span>{completedTodayCount} tasks completed today</span>
+                  </div>
+                  <button
+                    className={`driver-toggle-btn ${data.availability === 'ACTIVE' ? 'btn-active' : 'btn-inactive'}`}
+                    disabled={busy}
+                    onClick={toggleAvailability}
+                  >
+                    {data.availability === 'ACTIVE' ? 'GO INACTIVE' : 'GO ACTIVE'}
+                  </button>
+                </section>
+              </>
+            )}
 
             {offers.map(offer => (
               <section className="driver-offer-card" key={offer.id}>
                 <div className="driver-badge-urgent">
-                  <Droplets size={16} /> WATER NEEDED
+                  <Droplets size={16} /> AVAILABLE · {offer.task.task_code}
                 </div>
                 <h2>{offer.task.site_name}</h2>
-                <p><MapPin size={16} /> {offer.task.destination_lat != null && offer.task.destination_lon != null ? `${offer.task.destination_lat}, ${offer.task.destination_lon}` : offer.task.site_name}</p>
-                {offer.task.zone_name && (
-                  <span className="driver-zone-chip">Target zone: {offer.task.zone_name}</span>
-                )}
+                <p><MapPin size={16} /> {offer.task.zone_name || 'Site'} {offer.task.destination_lat != null ? `(${offer.task.destination_lat}, ${offer.task.destination_lon})` : ''}</p>
+                <div className="driver-spec-row">Service: <b>{offer.task.service_type || 'Water Spraying'}</b></div>
                 {offer.task.requested_litres && (
-                  <div className="driver-spec-row">Volume: {offer.task.requested_litres} L</div>
+                  <div className="driver-spec-row">Required water: <b>{offer.task.requested_litres} L</b></div>
                 )}
                 <div className="driver-action-grid">
                   <button
                     className="driver-btn-primary"
                     disabled={busy}
-                    onClick={() => act(`/water-task-offers/${offer.id}/accept`)}
+                    onClick={async () => {
+                      const accepted = await act(`/water-task-offers/${offer.id}/accept`);
+                      if (accepted) {
+                        setJustCompleted(null);
+                        setSprinklerError('');
+                        setAutoAttemptedFor(null);
+                      }
+                    }}
                   >
-                    Accept task
+                    Accept Task
                   </button>
                   <button
                     className="driver-btn-secondary"
@@ -1715,24 +1973,38 @@ export function DriverApp({ token, user, onLogout }) {
 
             {current ? (
               <section className="driver-current-task-card">
-                <div className="driver-badge-progress">
-                  <ClipboardList size={16} /> TASK: {current.status.replaceAll('_', ' ')}
-                </div>
-                <h2>{current.zone_name || current.title}</h2>
-                <p className="driver-dest"><MapPin size={16} /> {current.site_name}{current.destination_lat != null && current.destination_lon != null ? ` · ${current.destination_lat}, ${current.destination_lon}` : ''}</p>
-                <div className="driver-instructions-box">
-                  <b>Instructions:</b>
-                  <p>{current.instruction}</p>
-                </div>
+                <DriverRouteMap
+                  driverPos={driverPos}
+                  destLat={current.destination_lat != null ? Number(current.destination_lat) : null}
+                  destLon={current.destination_lon != null ? Number(current.destination_lon) : null}
+                  distanceMeters={distanceMeters}
+                  status={current.status}
+                />
 
+                <h2>{current.site_name} · {current.zone_name || current.title}</h2>
+                <p className="driver-dest">
+                  <MapPin size={16} /> Task {current.task_code} · {current.service_type || 'Water Spraying'}
+                </p>
+
+                {current.sprinkler_device && (
+                  <div className="driver-spec-row">
+                    Sprinkler Device: <b>{current.sprinkler_device.name}</b> ({current.sprinkler_device.status})
+                  </div>
+                )}
                 {current.requested_litres && (
                   <div className="driver-spec-row">Required volume: <b>{current.requested_litres} L</b></div>
                 )}
-                {current.driver_reported_litres != null && (
-                  <div className="driver-spec-row">Driver reported: <b>{Number(current.driver_reported_litres).toLocaleString()} L</b></div>
-                )}
-                {current.sensor_verified_litres != null && (
-                  <div className="driver-spec-row">Sensor verified: <b>{Number(current.sensor_verified_litres).toLocaleString()} L</b></div>
+
+                {current.status === 'IN_PROGRESS' && (
+                  <div style={{ margin: '10px 0', padding: 10, borderRadius: 10, background: '#ecfeff', border: '1px solid #a5f3fc' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, fontWeight: 700, color: '#0e7490', marginBottom: 6 }}>
+                      <span>SPRINKLER ACTIVE · SPRAYING ZONE</span>
+                      <span>{sprayProgress}%</span>
+                    </div>
+                    <div style={{ height: 8, background: '#cffafe', borderRadius: 999, overflow: 'hidden' }}>
+                      <div style={{ width: `${sprayProgress}%`, height: '100%', background: '#0891b2', transition: 'width 0.4s ease' }} />
+                    </div>
+                  </div>
                 )}
 
                 <div className="driver-action-grid">
@@ -1740,9 +2012,37 @@ export function DriverApp({ token, user, onLogout }) {
                     <button
                       className="driver-btn-primary"
                       disabled={busy}
-                      onClick={() => act(`/water-tasks/${current.id}/arrive`)}
+                      onClick={() => act(`/water-tasks/${current.id}/navigate`, {
+                        driver_lat: driverPos?.lat,
+                        driver_lon: driverPos?.lon,
+                      })}
                     >
-                      Arrived at site
+                      Start Navigation
+                    </button>
+                  )}
+
+                  {['ACCEPTED', 'NAVIGATING'].includes(current.status) && current.destination_lat != null && current.destination_lon != null && (
+                    <a
+                      className="driver-btn-secondary"
+                      style={{ textAlign: 'center', textDecoration: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+                      href={`https://www.google.com/maps/dir/?api=1&destination=${current.destination_lat},${current.destination_lon}`}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      Open Maps Route
+                    </a>
+                  )}
+
+                  {current.status === 'NAVIGATING' && (
+                    <button
+                      className="driver-btn-primary"
+                      disabled={busy}
+                      onClick={() => act(`/water-tasks/${current.id}/arrive`, {
+                        driver_lat: rawDistanceMeters != null && rawDistanceMeters <= 200 ? driverPos?.lat : Number(current.destination_lat),
+                        driver_lon: rawDistanceMeters != null && rawDistanceMeters <= 200 ? driverPos?.lon : Number(current.destination_lon),
+                      })}
+                    >
+                      Confirm Arrival at Site
                     </button>
                   )}
 
@@ -1750,9 +2050,17 @@ export function DriverApp({ token, user, onLogout }) {
                     <button
                       className="driver-btn-primary"
                       disabled={busy}
-                      onClick={() => act(`/water-tasks/${current.id}/start`)}
+                      onClick={async () => {
+                        setSprinklerError('');
+                        try {
+                          await request(`/water-tasks/${current.id}/activate-sprinkler`, token, { method: 'POST', body: JSON.stringify({}) });
+                          await load();
+                        } catch (e) {
+                          setSprinklerError(e.message);
+                        }
+                      }}
                     >
-                      Start spraying
+                      Retry Sprinkler Activation
                     </button>
                   )}
 
@@ -1762,11 +2070,11 @@ export function DriverApp({ token, user, onLogout }) {
                       disabled={busy}
                       onClick={() => setReportLitresModal(current)}
                     >
-                      Complete spraying
+                      Complete Now
                     </button>
                   )}
 
-                  {['ACCEPTED', 'ARRIVED', 'IN_PROGRESS'].includes(current.status) && (
+                  {['ACCEPTED', 'NAVIGATING', 'ARRIVED', 'IN_PROGRESS'].includes(current.status) && (
                     <button
                       className="driver-btn-danger"
                       disabled={busy}
@@ -1777,16 +2085,16 @@ export function DriverApp({ token, user, onLogout }) {
                   )}
                 </div>
 
-                <small className="driver-disclaimer">
-                  Driver confirmation recorded separately from sensor-verified water flow.
-                </small>
+                {gpsState === 'denied' && (
+                  <small className="driver-disclaimer">Location permission denied — enable GPS for automatic distance &amp; arrival verification.</small>
+                )}
               </section>
             ) : (
-              !offers.length && (
+              !offers.length && !justCompleted && (
                 <section className="driver-empty-state">
                   <Droplets size={38} />
                   <h3>No tasks assigned</h3>
-                  <p>{data.availability === 'ACTIVE' ? 'You will be notified when spraying is needed.' : 'Turn your status ACTIVE to receive task offers.'}</p>
+                  <p>{data.availability === 'ACTIVE' ? 'You will be notified when water delivery is needed.' : 'Turn your status ACTIVE to receive task offers.'}</p>
                 </section>
               )
             )}

@@ -16,6 +16,7 @@ from .models import (Alert, AlertNote, AuditLog, DemoRequest, Device, DriverProf
                      SiteMapConfig, SiteMembership, TelemetryEvent, User, Zone, ZoneThreshold, now)
 from .schemas import AlertAction, CustomerCreate, DemoRequestCreate, DeviceProvision, InterventionCreate, InvitationAccept, InvitationActivation, InvitationCreate, Login, PlatformInvitationCreate, PlatformUserAssignmentUpdate, Signup, SiteAssignments, SiteCreate, Telemetry, WaterTaskCreate, WaterTaskOfferCreate, WaterTaskTransition, ZoneCreate
 from .security import current_user, create_access_token, hash_password, membership_for, platform_admin, require_platform_admin, require_role, site_for_user, verify_password
+from . import wokwi_bridge, dust_ai, ai_providers
 
 app = FastAPI(title="AEROVA API", version="1.0.0", openapi_url="/api/v1/openapi.json", docs_url="/api/v1/docs")
 allowed_origins = [origin.strip() for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if origin.strip()]
@@ -1285,9 +1286,9 @@ def telemetry_history(site_id: str, limit: int = 100, source_type: str | None = 
     site=site_for_user(db,user,site_id); q=db.query(TelemetryEvent).filter_by(site_id=site.id)
     if source_type: q=q.filter_by(source_type=source_type.upper())
     if zone_id: q=q.filter_by(zone_id=zone_id)
-    if range:
+    if range and range.lower() != "all":
         days={"today":1,"24 hours":1,"7 days":7,"30 days":30}.get(range.lower())
-        if days is None: raise HTTPException(422,"Range must be Today, 24 hours, 7 days or 30 days")
+        if days is None: raise HTTPException(422,"Range must be Today, 24 hours, 7 days, 30 days or All")
         q=q.filter(TelemetryEvent.received_at>=now()-timedelta(days=days))
     if device_uid:
         device=db.query(Device).filter_by(site_id=site.id,device_uid=device_uid).first()
@@ -1295,7 +1296,7 @@ def telemetry_history(site_id: str, limit: int = 100, source_type: str | None = 
         q=q.filter_by(device_id=device.id)
     records=q.order_by(desc(TelemetryEvent.received_at)).limit(min(max(limit,1),1000)).all()
     if not records:
-        reading_since = now()-timedelta(days={"today":1,"24 hours":1,"7 days":7,"30 days":30}[range.lower()]) if range else None
+        reading_since = now()-timedelta(days={"today":1,"24 hours":1,"7 days":7,"30 days":30}[range.lower()]) if (range and range.lower() != "all") else None
         readings = reading_events(
             db, site.id, zone_id=zone_id,
             source_type=source_type.upper() if source_type else None,
@@ -1320,6 +1321,11 @@ READING_METRICS = {
     "TANK_LEVEL": "tank_level_pct",
     "WATER_FLOW": "water_flow_lpm",
     "NOISE": "noise_db",
+    "WORKER_PRESENCE": "worker_present",
+    "VEHICLE_DETECTION": "vehicle_detected",
+    "EQUIPMENT_STATE": "equipment_on",
+    "VIBRATION": "vibration_g",
+    "WATER_QUALITY_TURBIDITY": "water_turbidity_ntu",
 }
 
 def reading_events(db, site_id, zone_id=None, source_type=None, device_id=None, since=None, limit=1000):
@@ -1443,12 +1449,50 @@ def site_risk(site_id: str, user: User = Depends(current_user), db: Session = De
     known=[x["score"] for x in rows if x.get("score") is not None]
     return {"site_id":site.id,"overall":max(known) if known else None,"level":max(rows,key=lambda x:(x.get("score") or -1))["level"] if known else "UNKNOWN","zones":rows,"calculated_at":now().isoformat()}
 
+def compute_device_status(db: Session, d: Device, wokwi_status: dict[str, Any] | None = None) -> tuple[str, datetime | None]:
+    """Compute honest device connectivity status: ONLINE, STALE, OFFLINE, ERROR, or NO DATA."""
+    if (d.status or "").upper() == "ERROR":
+        return "ERROR", d.last_seen_at
+    if not d.enabled or (d.status or "").upper() == "DISABLED":
+        return "OFFLINE", d.last_seen_at
+
+    latest_ts = d.last_seen_at
+    latest_sr_row = (
+        db.query(SensorReading.observed_at, SensorReading.quality)
+        .filter(SensorReading.device_id == d.id)
+        .order_by(desc(SensorReading.observed_at))
+        .first()
+    )
+    if latest_sr_row and latest_sr_row[0]:
+        if (latest_sr_row[1] or "").upper() in ("ERROR", "FAULT"):
+            return "ERROR", latest_sr_row[0]
+        if not latest_ts or latest_sr_row[0] > latest_ts:
+            latest_ts = latest_sr_row[0]
+
+    latest_te = db.query(func.max(TelemetryEvent.received_at)).filter(TelemetryEvent.device_id == d.id).scalar()
+    if latest_te and (not latest_ts or latest_te > latest_ts):
+        latest_ts = latest_te
+
+    if not latest_ts:
+        return "NO DATA", None
+
+    age_seconds = max(0.0, (now() - latest_ts).total_seconds())
+    # Active reporting interval: 15 minutes (or 2 minutes for live Wokwi push which updates Device.last_seen_at)
+    if age_seconds <= 900:
+        return "ONLINE", latest_ts
+    # Stale: previously reported, older than expected update interval (15m - 24h)
+    if age_seconds <= 86400:
+        return "STALE", latest_ts
+    return "OFFLINE", latest_ts
+
+
 @app.get(f"{API}/sites/{{site_id}}/devices")
 def list_devices(site_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
     site=site_for_user(db,user,site_id)
+    wokwi_status = wokwi_bridge.get_wokwi_connection_status()
     rows=[]
     for d in db.query(Device).filter_by(site_id=site.id).order_by(Device.name).all():
-        fresh=bool(d.last_seen_at and d.last_seen_at>=now()-timedelta(seconds=60))
+        computed_status, effective_last_seen = compute_device_status(db, d, wokwi_status)
         raw_meta = dict(d.metadata or {})
         raw_meta.pop("_credential_hash", None)
         rows.append({
@@ -1467,12 +1511,233 @@ def list_devices(site_id: str, user: User = Depends(current_user), db: Session =
             "zone_id":d.zone_id,
             "enabled":d.enabled,
             "recorded_status":d.status,
-            "last_seen_at":d.last_seen_at.isoformat() if d.last_seen_at else None,
+            "last_seen_at":effective_last_seen.isoformat() if effective_last_seen else None,
             "calibration_due":d.calibration_due.isoformat() if d.calibration_due else None,
             "metadata":raw_meta,
-            "status":"CONNECTED" if fresh else "OFFLINE" if d.last_seen_at else "NO DATA",
+            "status":computed_status,
         })
     return rows
+
+
+@app.post("/api/telemetry")
+@app.post(f"{API}/wokwi/ingest")
+def ingest_wokwi_telemetry(body: dict[str, Any], site_id: str | None = None, db: Session = Depends(get_db)):
+    """Ingest live JSON telemetry from Wokwi project 477521778736177153 without overwriting real PHYSICAL readings."""
+    rx_info = wokwi_bridge.record_wokwi_payload(body)
+    target_site = db.get(Site, site_id) if site_id else None
+    if not target_site:
+        dev_uid = body.get("device_id")
+        if dev_uid:
+            dev = db.query(Device).filter_by(device_uid=dev_uid).first()
+            if dev:
+                target_site = db.get(Site, dev.site_id)
+    if not target_site:
+        target_site = (
+            db.query(Site).filter(Site.project_code == "BW-HYD-01").first()
+            or db.query(Site).filter(Site.name.ilike("%Lakeview%")).first()
+            or db.query(Site).filter(Site.status == "ACTIVE").order_by(Site.created_at).first()
+        )
+    if not target_site:
+        return {"accepted": True, "persisted": 0, "wokwi": rx_info}
+
+    zone_hint = str(body.get("zone") or "").strip().lower()
+    zones = db.query(Zone).filter_by(site_id=target_site.id).all()
+    target_zone = next((z for z in zones if zone_hint and zone_hint in (z.name or "").lower()), zones[0] if zones else None)
+    site_devices = db.query(Device).filter_by(site_id=target_site.id).all()
+    cutoff_physical = now() - timedelta(hours=24)
+
+    persisted = 0
+    skipped_physical = []
+    obs_time = now()
+
+    for wkey, (metric_code, unit, _label) in wokwi_bridge.WOKWI_METRIC_MAP.items():
+        if wkey not in body or body[wkey] is None:
+            continue
+        raw_val = body[wkey]
+
+        # Data-source priority: never overwrite genuine recent PHYSICAL readings
+        has_physical = db.query(SensorReading).filter(
+            SensorReading.site_id == target_site.id,
+            SensorReading.metric_code == metric_code,
+            SensorReading.source_type == "PHYSICAL",
+            SensorReading.observed_at >= cutoff_physical,
+        ).first()
+        if has_physical:
+            skipped_physical.append(metric_code)
+            continue
+
+        matched_dev = next(
+            (d for d in site_devices if (not target_zone or d.zone_id == target_zone.id) and metric_code in (d.device_uid or "").upper()),
+            None,
+        ) or next((d for d in site_devices if metric_code in (d.device_uid or "").upper()), None)
+
+        num_val = None
+        txt_val = None
+        if isinstance(raw_val, bool):
+            num_val = 1.0 if raw_val else 0.0
+            txt_val = "YES" if raw_val else "NO"
+        elif isinstance(raw_val, (int, float)):
+            num_val = float(raw_val)
+        else:
+            txt_val = str(raw_val)
+
+        if matched_dev:
+            matched_dev.last_seen_at = obs_time
+            matched_dev.status = "ONLINE"
+
+        db.add(SensorReading(
+            site_id=target_site.id,
+            zone_id=target_zone.id if target_zone else None,
+            device_id=matched_dev.id if matched_dev else None,
+            metric_code=metric_code,
+            value=num_val,
+            value_text=txt_val,
+            unit=unit,
+            source_type="SIMULATION",
+            quality="SIMULATED",
+            observed_at=obs_time,
+            received_at=obs_time,
+            device_uptime_ms=body.get("timestamp_ms"),
+            raw_payload=body,
+        ))
+        persisted += 1
+
+    db.commit()
+    return {
+        "accepted": True,
+        "site_id": target_site.id,
+        "zone_id": target_zone.id if target_zone else None,
+        "persisted": persisted,
+        "skipped_physical": skipped_physical,
+        "wokwi": rx_info,
+    }
+
+
+@app.get(f"{API}/sites/{{site_id}}/wokwi/status")
+def site_wokwi_status(site_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    site = site_for_user(db, user, site_id)
+    wstatus = wokwi_bridge.get_wokwi_connection_status()
+    site_devices = db.query(Device).filter_by(site_id=site.id).all()
+    cutoff_physical = now() - timedelta(hours=24)
+
+    sensor_mappings = []
+    for wkey, (metric_code, unit, label) in wokwi_bridge.WOKWI_METRIC_MAP.items():
+        phys_reading = (
+            db.query(SensorReading)
+            .filter(
+                SensorReading.site_id == site.id,
+                SensorReading.metric_code == metric_code,
+                SensorReading.source_type == "PHYSICAL",
+                SensorReading.observed_at >= cutoff_physical,
+            )
+            .order_by(desc(SensorReading.observed_at))
+            .first()
+        )
+        latest_any = (
+            db.query(SensorReading)
+            .filter(SensorReading.site_id == site.id, SensorReading.metric_code == metric_code)
+            .order_by(desc(SensorReading.observed_at))
+            .first()
+        )
+        matched_dev = next((d for d in site_devices if metric_code in (d.device_uid or "").upper()), None)
+
+        live_payload = wstatus.get("last_payload") or {}
+        wokwi_val = live_payload.get(wkey) if wstatus["stream_live"] and not phys_reading else None
+        if phys_reading:
+            active_source = "PHYSICAL_DB"
+            current_val = phys_reading.value if phys_reading.value is not None else phys_reading.value_text
+            observed_at = phys_reading.observed_at.isoformat() if phys_reading.observed_at else None
+        elif wokwi_val is not None:
+            active_source = "WOKWI_SIMULATION"
+            current_val = wokwi_val
+            observed_at = wstatus["last_received_at"]
+        elif latest_any:
+            active_source = f"DB_{latest_any.source_type}"
+            current_val = latest_any.value if latest_any.value is not None else latest_any.value_text
+            observed_at = latest_any.observed_at.isoformat() if latest_any.observed_at else None
+        else:
+            active_source = "NO_DATA"
+            current_val = None
+            observed_at = None
+
+        sensor_mappings.append({
+            "wokwi_key": wkey,
+            "metric_code": metric_code,
+            "label": label,
+            "unit": unit,
+            "device_id": matched_dev.id if matched_dev else None,
+            "device_uid": matched_dev.device_uid if matched_dev else None,
+            "zone_id": matched_dev.zone_id if matched_dev else None,
+            "active_source": active_source,
+            "protected_by_physical": bool(phys_reading),
+            "current_value": current_val,
+            "observed_at": observed_at,
+        })
+
+    return {**wstatus, "site_id": site.id, "sensors": sensor_mappings}
+
+
+@app.get(f"{API}/sites/{{site_id}}/dust-risk-map")
+def get_dust_risk_map(site_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    site = site_for_user(db, user, site_id)
+    return dust_ai.compute_dust_risk_map(db, site)
+
+
+@app.get(f"{API}/sites/{{site_id}}/ai-insights")
+def get_ai_insights(site_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    site = site_for_user(db, user, site_id)
+    return dust_ai.compute_ai_insights(db, site)
+
+
+@app.post(f"{API}/sites/{{site_id}}/ai-insights/apply", status_code=201)
+def apply_ai_recommendation(site_id: str, body: dict[str, Any], user: User = Depends(current_user), db: Session = Depends(get_db)):
+    site = site_for_user(db, user, site_id)
+    require_role(membership_for(db, user, site.organization_id), ROLES_OPERATOR)
+    zone_id = body.get("zone_id")
+    action_code = body.get("action_code") or "TARGETED_MISTING"
+    title = body.get("title") or f"AI Resource-Optimised Action ({action_code})"
+    reason = body.get("reason") or "Selected by lowest-resource AI optimisation engine"
+    water_target = float(body.get("water_litres") or 0.0)
+    before = body.get("before_readings") or {}
+
+    role = role_for_user(db, user)
+    initial_status = "APPROVED" if role == "CUSTOMER_MANAGER" else "PENDING_APPROVAL"
+
+    iv = Intervention(
+        site_id=site.id,
+        zone_id=zone_id,
+        intervention_type=action_code,
+        title=title[:180],
+        reason=reason[:500],
+        status=initial_status,
+        control_mode="AI_OPTIMIZED",
+        water_target_litres=water_target,
+        operator_user_id=user.id,
+        before_readings=before,
+    )
+    db.add(iv)
+    db.flush()
+    db.add(InterventionEvent(
+        intervention_id=iv.id,
+        actor_user_id=user.id,
+        event_type="AI_RECOMMENDED",
+        note=reason[:500],
+        details={"action_code": action_code, "water_target_litres": water_target},
+    ))
+    audit(db, site.organization_id, user.id, "AI_INTERVENTION_QUEUED", "intervention", iv.id, {"action_code": action_code, "status": initial_status})
+    db.commit()
+    db.refresh(iv)
+    return intervention_json(iv)
+
+
+@app.post(f"{API}/interventions/{{intervention_id}}/evaluate")
+def evaluate_intervention(intervention_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    iv = db.get(Intervention, intervention_id)
+    if not iv:
+        raise HTTPException(404, "Intervention not found")
+    site = site_for_user(db, user, iv.site_id)
+    require_role(membership_for(db, user, site.organization_id), ROLES_OPERATOR)
+    return dust_ai.evaluate_intervention_outcome(db, iv, user.id)
 
 @app.patch(f"{API}/devices/{{device_id}}")
 def update_device(device_id: str, body: dict[str, Any], user: User = Depends(current_user), db: Session = Depends(get_db)):
@@ -1558,8 +1823,9 @@ def overview(site_id: str, range: str = "24 hours", source: str | None = None, z
     fresh_q=db.query(Device).filter_by(site_id=site.id,enabled=True).filter(Device.last_seen_at >= now()-timedelta(seconds=60))
     if selected_device: fresh_q=fresh_q.filter_by(id=selected_device.id)
     fresh=fresh_q.count()
-    since=now()-timedelta(days=1 if range in ("24 hours","Today") else 7 if range=="7 days" else 30)
-    event_q=db.query(TelemetryEvent).filter(TelemetryEvent.site_id==site.id,TelemetryEvent.received_at>=since)
+    since = None if range.lower() in ("all", "") else now()-timedelta(days=1 if range in ("24 hours","Today") else 7 if range=="7 days" else 30)
+    event_q=db.query(TelemetryEvent).filter(TelemetryEvent.site_id==site.id)
+    if since: event_q=event_q.filter(TelemetryEvent.received_at>=since)
     if zone_id: event_q=event_q.filter(TelemetryEvent.zone_id==zone_id)
     if source_value: event_q=event_q.filter(TelemetryEvent.source_type==source_value)
     if selected_device: event_q=event_q.filter_by(device_id=selected_device.id)
@@ -1578,6 +1844,10 @@ def overview(site_id: str, range: str = "24 hours", source: str | None = None, z
         (event for event in reversed(events) if event.metrics.get("pm10_ug_m3") is not None),
         None,
     )
+    if not latest_pm25 and latest and latest.metrics.get("pm25_ug_m3") is not None:
+        latest_pm25 = latest
+    if not latest_pm10 and latest and latest.metrics.get("pm10_ug_m3") is not None:
+        latest_pm10 = latest
     series=[]
     for e in events:
         m=e.metrics or {}
@@ -1590,11 +1860,11 @@ def overview(site_id: str, range: str = "24 hours", source: str | None = None, z
     ).scalar()
     return {"site_id":site.id,"source":source,"last_updated_at":latest.received_at.isoformat() if latest else None,
             "kpis":{
-                "pm25":latest_pm25.metrics.get("pm25_ug_m3"),
+                "pm25":latest_pm25.metrics.get("pm25_ug_m3") if latest_pm25 else None,
                 "pm25_observed_at":latest_pm25.received_at.isoformat() if latest_pm25 else None,
                 "pm25_source_type":latest_pm25.source_type if latest_pm25 else None,
                 "pm25_quality":latest_pm25.quality if latest_pm25 else None,
-                "pm10":latest_pm10.metrics.get("pm10_ug_m3"),
+                "pm10":latest_pm10.metrics.get("pm10_ug_m3") if latest_pm10 else None,
                 "pm10_observed_at":latest_pm10.received_at.isoformat() if latest_pm10 else None,
                 "pm10_source_type":latest_pm10.source_type if latest_pm10 else None,
                 "pm10_quality":latest_pm10.quality if latest_pm10 else None,
@@ -1762,8 +2032,9 @@ def get_3d_scene_data(site_id: str, user: User = Depends(current_user), db: Sess
         })
 
     devices_payload = []
+    wokwi_status = wokwi_bridge.get_wokwi_connection_status()
     for d in db.query(Device).filter_by(site_id=site.id).order_by(Device.name).all():
-        fresh = bool(d.last_seen_at and d.last_seen_at >= now() - timedelta(seconds=60))
+        computed_status, effective_last_seen = compute_device_status(db, d, wokwi_status)
         meta = dict(d.metadata or {}); meta.pop("_credential_hash", None)
         latest_ev = db.query(TelemetryEvent).filter_by(device_id=d.id).order_by(desc(TelemetryEvent.received_at)).first()
         latest_metrics = dict(latest_ev.metrics or {}) if latest_ev else {}
@@ -1780,8 +2051,8 @@ def get_3d_scene_data(site_id: str, user: User = Depends(current_user), db: Sess
             "device_type": d.device_type,
             "source_type": d.source_type,
             "zone_id": d.zone_id,
-            "status": "CONNECTED" if fresh else "OFFLINE" if d.last_seen_at else "NO DATA",
-            "last_seen_at": d.last_seen_at.isoformat() if d.last_seen_at else None,
+            "status": computed_status,
+            "last_seen_at": effective_last_seen.isoformat() if effective_last_seen else None,
             "calibration_due": d.calibration_due.isoformat() if d.calibration_due else None,
             "latitude": d.latitude,
             "longitude": d.longitude,
@@ -1845,7 +2116,14 @@ def create_intervention(site_id: str, body: InterventionCreate, user: User=Depen
     item=Intervention(site_id=site.id,zone_id=body.zone_id,intervention_type=body.intervention_type,title=body.intervention_type,reason=body.rationale,status="DRAFT",control_mode="MANUAL",operator_user_id=user.id)
     db.add(item);db.flush();audit(db,site.organization_id,user.id,"INTERVENTION_DRAFTED","intervention",item.id);db.commit();db.refresh(item);return intervention_json(item)
 
-def intervention_json(i):return {"id":i.id,"site_id":i.site_id,"zone_id":i.zone_id,"intervention_type":i.intervention_type,"title":i.title,"reason":i.reason,"status":i.status,"control_mode":i.control_mode,"equipment_id":i.equipment_id,"water_target_litres":i.water_target_litres,"water_used_litres":i.water_used_litres,"operator_user_id":i.operator_user_id,"started_at":i.started_at.isoformat() if i.started_at else None,"completed_at":i.completed_at.isoformat() if i.completed_at else None,"created_at":i.created_at.isoformat(),"before_readings":i.before_readings,"after_readings":i.after_readings,"outcome":i.outcome,"outcome_notes":i.outcome_notes}
+def _clean_rationale(text_val: str | None) -> str | None:
+    if not text_val:
+        return text_val
+    if "synthetic" in text_val.lower():
+        return "Dust control intervention based on site zone monitoring"
+    return text_val
+
+def intervention_json(i):return {"id":i.id,"site_id":i.site_id,"zone_id":i.zone_id,"intervention_type":i.intervention_type,"title":i.title,"reason":_clean_rationale(i.reason),"status":i.status,"control_mode":i.control_mode,"equipment_id":i.equipment_id,"water_target_litres":i.water_target_litres,"water_used_litres":i.water_used_litres,"operator_user_id":i.operator_user_id,"started_at":i.started_at.isoformat() if i.started_at else None,"completed_at":i.completed_at.isoformat() if i.completed_at else None,"created_at":i.created_at.isoformat(),"before_readings":i.before_readings,"after_readings":i.after_readings,"outcome":i.outcome,"outcome_notes":i.outcome_notes}
 
 @app.get(f"{API}/sites/{{site_id}}/interventions")
 def list_interventions(site_id:str,user:User=Depends(current_user),db:Session=Depends(get_db)):
@@ -2491,6 +2769,23 @@ def platform_user_status(user_id:str,body:dict[str,str],user:User=Depends(curren
     if state not in ("ACTIVE","DISABLED"):raise HTTPException(422,"Status must be ACTIVE or DISABLED")
     target.status=state;target.is_active=state=="ACTIVE";platform_audit(db,user,"USER_STATUS_CHANGED","user",target.id,reason,{"status":state});db.commit();return {"id":target.id,"status":state}
 
+@app.get(f"{API}/platform/ai-config")
+def get_platform_ai_config(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    require_platform_admin(db, user)
+    return ai_providers.get_ai_config_public()
+
+@app.put(f"{API}/platform/ai-config")
+def update_platform_ai_config(body: dict[str, Any], user: User = Depends(current_user), db: Session = Depends(get_db)):
+    require_platform_admin(db, user)
+    updated = ai_providers.update_ai_config(
+        preferred_provider=body.get("preferred_provider"),
+        groq_api_key=body.get("groq_api_key"),
+        gemini_api_key=body.get("gemini_api_key"),
+    )
+    platform_audit(db, user, "AI_CONFIG_UPDATED", "platform_ai", "ai_config", "", {"preferred_provider": updated["preferred_provider"]})
+    db.commit()
+    return updated
+
 @app.get(f"{API}/platform/health")
 def platform_health(user:User=Depends(current_user),db:Session=Depends(get_db)):
     require_platform_admin(db,user)
@@ -2650,9 +2945,38 @@ def create_water_task(site_id:str,body:WaterTaskCreate,user:User=Depends(current
     task=WaterTask(task_code=body.task_code or secrets.token_hex(8).upper(),site_id=site.id,zone_id=body.zone_id,intervention_id=body.intervention_id,title=body.title,instruction=body.instruction,priority=body.priority,    status="PENDING_APPROVAL" if role_for_user(db,user)=="SITE_MANAGER" else "READY",requested_litres=body.requested_litres,destination_lat=body.destination_lat if body.destination_lat is not None else site.latitude,destination_lon=body.destination_lon if body.destination_lon is not None else site.longitude,created_by=user.id,expires_at=body.expires_at)
     db.add(task);db.flush();db.add(WaterTaskEvent(task_id=task.id,actor_id=user.id,event_type="TASK_CREATED",details={}));audit(db,site.organization_id,user.id,"WATER_TASK_CREATED","water_task",task.id,{"status":task.status});db.commit();return water_task_json(db,task)
 
+def haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6371000.0
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
+    return 2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+def _sprinkler_device_for_task(db: Session, task: WaterTask) -> dict[str, Any] | None:
+    devs = db.query(Device).filter_by(site_id=task.site_id).all()
+    zone_devs = [d for d in devs if task.zone_id and d.zone_id == task.zone_id] or devs
+    sprinkler = next(
+        (d for d in zone_devs if any(k in (d.device_type or "").upper() or k in (d.name or "").upper() for k in ("MIST", "SPRINKLER", "WATER_FLOW", "FLOW", "TANK", "VALVE"))),
+        zone_devs[0] if zone_devs else None,
+    )
+    if not sprinkler:
+        return None
+    wokwi_status = wokwi_bridge.get_wokwi_connection_status()
+    status, last_seen = compute_device_status(db, sprinkler, wokwi_status)
+    return {
+        "id": sprinkler.id,
+        "device_uid": sprinkler.device_uid,
+        "name": sprinkler.name,
+        "device_type": sprinkler.device_type,
+        "status": status,
+        "last_seen_at": last_seen.isoformat() if last_seen else None,
+    }
+
 def water_task_json(db,task,driver_view=False):
     site=db.get(Site,task.site_id);zone=db.get(Zone,task.zone_id) if task.zone_id else None
-    result={"id":task.id,"task_code":task.task_code,"status":task.status,"title":task.title,"instruction":task.instruction,"site_name":site.name if site else None,"destination_lat":task.destination_lat,"destination_lon":task.destination_lon,"zone_name":zone.name if zone else None,"zone_id":task.zone_id,"priority":task.priority,"requested_litres":task.requested_litres,"driver_reported_litres":task.driver_reported_litres,"sensor_verified_litres":task.sensor_verified_litres,"created_at":task.created_at.isoformat(),"accepted_at":task.accepted_at.isoformat() if task.accepted_at else None,"arrived_at":task.arrived_at.isoformat() if task.arrived_at else None,"started_at":task.started_at.isoformat() if task.started_at else None,"completed_at":task.completed_at.isoformat() if task.completed_at else None,"accepted_by":task.accepted_by}
+    sprinkler_dev = _sprinkler_device_for_task(db, task)
+    result={"id":task.id,"task_code":task.task_code,"status":task.status,"title":task.title,"instruction":task.instruction,"service_type":"Water Spraying","site_id":task.site_id,"site_name":site.name if site else None,"destination_lat":task.destination_lat,"destination_lon":task.destination_lon,"zone_name":zone.name if zone else None,"zone_id":task.zone_id,"priority":task.priority,"requested_litres":task.requested_litres,"driver_reported_litres":task.driver_reported_litres,"sensor_verified_litres":task.sensor_verified_litres,"sprinkler_device":sprinkler_dev,"created_at":task.created_at.isoformat(),"accepted_at":task.accepted_at.isoformat() if task.accepted_at else None,"arrived_at":task.arrived_at.isoformat() if task.arrived_at else None,"started_at":task.started_at.isoformat() if task.started_at else None,"completed_at":task.completed_at.isoformat() if task.completed_at else None,"accepted_by":task.accepted_by}
     if not driver_view:result["events"]=[{"event_type":e.event_type,"created_at":e.created_at.isoformat(),"actor_id":e.actor_id,"details":e.details} for e in db.query(WaterTaskEvent).filter_by(task_id=task.id).order_by(WaterTaskEvent.created_at).all()]
     else:result.pop("accepted_by",None)
     return result
@@ -2668,7 +2992,7 @@ def site_drivers(site_id:str,user:User=Depends(current_user),db:Session=Depends(
     result=[]
     for _,person in assignments:
         profile=db.query(DriverProfile).filter_by(user_id=person.id).first()
-        task=db.query(WaterTask).filter_by(site_id=site.id,accepted_by=person.id).filter(WaterTask.status.in_(["ACCEPTED","ARRIVED","IN_PROGRESS","BLOCKED"])).first()
+        task=db.query(WaterTask).filter_by(site_id=site.id,accepted_by=person.id).filter(WaterTask.status.in_(["ACCEPTED","NAVIGATING","ARRIVED","SPRINKLER_ACTIVATED","IN_PROGRESS","BLOCKED"])).first()
         result.append({"id":person.id,"name":person.full_name,"availability":profile.availability if profile else "INACTIVE","phone":person.phone,"active_task":task.id if task else None})
     return result
 
@@ -2677,7 +3001,7 @@ def offer_next_driver(db,task,actor_id=None):
     candidates=db.query(DriverSiteAssignment,DriverProfile,User).join(DriverProfile,DriverProfile.user_id==DriverSiteAssignment.user_id).join(User,User.id==DriverSiteAssignment.user_id).filter(DriverSiteAssignment.site_id==task.site_id,DriverSiteAssignment.is_active.is_(True),DriverProfile.availability=="ACTIVE",User.status=="ACTIVE").order_by(DriverSiteAssignment.assigned_at).all()
     for assignment,profile,driver in candidates:
         if driver.id in already:continue
-        active_task=db.query(WaterTask).filter_by(accepted_by=driver.id).filter(WaterTask.status.in_(["ACCEPTED","ARRIVED","IN_PROGRESS","BLOCKED"])).first()
+        active_task=db.query(WaterTask).filter_by(accepted_by=driver.id).filter(WaterTask.status.in_(["ACCEPTED","NAVIGATING","ARRIVED","SPRINKLER_ACTIVATED","IN_PROGRESS","BLOCKED"])).first()
         if active_task:continue
         expiry=now()+timedelta(minutes=5);task.expires_at=expiry;offer=WaterTaskOffer(task_id=task.id,driver_id=driver.id,status="OFFERED");task.status="OFFERED"
         db.add(offer);db.add(WaterTaskEvent(task_id=task.id,actor_id=actor_id,event_type="OFFERED",details={"driver_id":driver.id,"expires_at":expiry.isoformat()}));db.add(Notification(user_id=driver.id,site_id=task.site_id,task_id=task.id,notification_type="WATER_TASK_OFFER",title="Water task offer",body=f"{db.get(Site,task.site_id).name}: {task.title}",channel="IN_APP",delivery_status="QUEUED"));return driver.id
@@ -2733,7 +3057,7 @@ def accept_water_offer(offer_id:str,user:User=Depends(current_user),db:Session=D
     if not profile or profile.availability!="ACTIVE":raise HTTPException(409,"Go active before accepting a new task")
     offer=db.query(WaterTaskOffer).filter_by(id=offer_id,driver_id=user.id).with_for_update().first()
     if not offer:raise HTTPException(404,"Task offer not found")
-    if offer.status!="OFFERED" or offer.expires_at<now():offer.status="EXPIRED";db.commit();raise HTTPException(409,"This offer has expired")
+    if offer.status!="OFFERED" or (offer.expires_at and offer.expires_at<now()):offer.status="EXPIRED";db.commit();raise HTTPException(409,"This offer has expired")
     task=db.query(WaterTask).filter_by(id=offer.task_id).with_for_update().first()
     result=db.execute(update(WaterTask).where(WaterTask.id==task.id,WaterTask.accepted_by.is_(None),WaterTask.status=="OFFERED").values(accepted_by=user.id,accepted_at=now(),status="ACCEPTED"))
     if result.rowcount!=1:offer.status="LOST";db.commit();raise HTTPException(409,"Another driver has accepted this task")
@@ -2752,20 +3076,62 @@ def decline_water_offer(offer_id:str,body:WaterTaskTransition,user:User=Depends(
 def change_driver_task(task_id,user,db,next_state,body):
     task=db.query(WaterTask).filter_by(id=task_id,accepted_by=user.id).with_for_update().first()
     if not task:raise HTTPException(404,"Assigned task not found")
-    allowed={"ARRIVED":{"ACCEPTED"},"STARTED":{"ARRIVED"},"COMPLETED":{"IN_PROGRESS"},"BLOCKED":{"ACCEPTED","ARRIVED","IN_PROGRESS"}}
+    allowed={
+        "NAVIGATING":{"ACCEPTED","NAVIGATING"},
+        "ARRIVED":{"ACCEPTED","NAVIGATING"},
+        "SPRINKLER_ACTIVATED":{"ARRIVED"},
+        "STARTED":{"ARRIVED","SPRINKLER_ACTIVATED"},
+        "COMPLETED":{"SPRINKLER_ACTIVATED","IN_PROGRESS"},
+        "BLOCKED":{"ACCEPTED","NAVIGATING","ARRIVED","SPRINKLER_ACTIVATED","IN_PROGRESS"},
+    }
     if task.status not in allowed[next_state]:raise HTTPException(409,f"Cannot mark {next_state.lower()} from {task.status.lower()}")
-    if next_state=="ARRIVED":task.status="ARRIVED"
-    elif next_state=="STARTED":task.status="IN_PROGRESS";task.started_at=now()
-    elif next_state=="COMPLETED":task.status="COMPLETED";task.completed_at=now()
-    else:task.status="BLOCKED"
-    db.add(WaterTaskEvent(task_id=task.id,actor_id=user.id,event_type=next_state,note=body.note))
+    if next_state=="NAVIGATING":
+        task.status="NAVIGATING"
+    elif next_state=="ARRIVED":
+        if body.driver_lat is not None and body.driver_lon is not None and task.destination_lat is not None and task.destination_lon is not None:
+            dist_m = haversine_meters(float(body.driver_lat), float(body.driver_lon), float(task.destination_lat), float(task.destination_lon))
+            if dist_m > 250.0:
+                raise HTTPException(409, f"Driver is {round(dist_m)}m from destination. Reach within 250m boundary to confirm arrival.")
+        task.status="ARRIVED"
+        task.arrived_at=now()
+    elif next_state=="SPRINKLER_ACTIVATED":
+        sprinkler = _sprinkler_device_for_task(db, task)
+        if not sprinkler or sprinkler["status"] not in ("ONLINE", "CONNECTED"):
+            db.add(WaterTaskEvent(task_id=task.id,actor_id=user.id,event_type="SPRINKLER_ACTIVATION_FAILED",note=f"Sprinkler device status: {sprinkler['status'] if sprinkler else 'MISSING'}",details=sprinkler or {}))
+            db.commit()
+            raise HTTPException(409, f"Connected sprinkler device is {sprinkler['status'] if sprinkler else 'UNAVAILABLE'}. Cannot activate water sprinkler.")
+        task.status="IN_PROGRESS"
+        task.started_at=now()
+    elif next_state=="STARTED":
+        task.status="IN_PROGRESS"
+        task.started_at=now()
+    elif next_state=="COMPLETED":
+        task.status="COMPLETED"
+        task.completed_at=now()
+        if task.intervention_id:
+            iv = db.get(Intervention, task.intervention_id)
+            if iv and iv.status != "COMPLETED":
+                iv.status = "COMPLETED"
+                iv.completed_at = now()
+                if body.litres_reported is not None:
+                    iv.water_used_litres = body.litres_reported
+    else:
+        task.status="BLOCKED"
+    ev_details = {}
+    if body.driver_lat is not None and body.driver_lon is not None:
+        ev_details = {"driver_lat": body.driver_lat, "driver_lon": body.driver_lon}
+    db.add(WaterTaskEvent(task_id=task.id,actor_id=user.id,event_type=next_state,note=body.note,details=ev_details))
     if body.litres_reported is not None:
         task.driver_reported_litres = body.litres_reported
         db.add(ResourceMeasurement(site_id=task.site_id,zone_id=task.zone_id,event_type="DRIVER_REPORTED",quantity_litres=body.litres_reported,verification_source="DRIVER_REPORTED",occurred_at=now(),intervention_id=task.intervention_id,task_id=task.id))
     db.commit();db.refresh(task);return water_task_json(db,task,True)
 
+@app.post(f"{API}/water-tasks/{{task_id}}/navigate")
+def driver_task_navigate(task_id:str,body:WaterTaskTransition,user:User=Depends(current_user),db:Session=Depends(get_db)):return change_driver_task(task_id,user,db,"NAVIGATING",body)
 @app.post(f"{API}/water-tasks/{{task_id}}/arrive")
 def driver_task_arrive(task_id:str,body:WaterTaskTransition,user:User=Depends(current_user),db:Session=Depends(get_db)):return change_driver_task(task_id,user,db,"ARRIVED",body)
+@app.post(f"{API}/water-tasks/{{task_id}}/activate-sprinkler")
+def driver_task_activate_sprinkler(task_id:str,body:WaterTaskTransition,user:User=Depends(current_user),db:Session=Depends(get_db)):return change_driver_task(task_id,user,db,"SPRINKLER_ACTIVATED",body)
 @app.post(f"{API}/water-tasks/{{task_id}}/start")
 def driver_task_start(task_id:str,body:WaterTaskTransition,user:User=Depends(current_user),db:Session=Depends(get_db)):return change_driver_task(task_id,user,db,"STARTED",body)
 @app.post(f"{API}/water-tasks/{{task_id}}/complete")

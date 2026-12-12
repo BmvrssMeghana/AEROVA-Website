@@ -542,13 +542,23 @@ export default function SiteScene({
   selectedZone = 'ALL',
   selectedDeviceId = null,
   cameraMode = 'AERIAL',
+  showBoundaries = true,
+  showSensors = true,
+  showLabels = true,
+  dustRiskData = null,
+  showHeatmap = true,
+  heatmapLayer = 'COMBINED',
+  showWind = true,
   onSelectZone,
   onSelectDevice,
   onHoverDevice,
 }) {
   const hostRef = useRef(null);
+  const sceneRef = useRef(null);
   const cameraStateRef = useRef(null);
   const zoneMetaRef = useRef([]);
+  const sensorGroupsRef = useRef([]);
+  const heatmapGroupRef = useRef(null);
   const onSelectZoneRef = useRef(onSelectZone);
   const onSelectDeviceRef = useRef(onSelectDevice);
   const onHoverDeviceRef = useRef(onHoverDevice);
@@ -575,6 +585,7 @@ export default function SiteScene({
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color('#dfe9f2');
+    sceneRef.current = scene;
     scene.fog = new THREE.Fog('#dfe9f2', Math.max(siteWidth, siteHeight) * 2.2, Math.max(siteWidth, siteHeight) * 5.8);
 
     const camera = new THREE.PerspectiveCamera(40, 1, 0.2, 100000);
@@ -706,7 +717,7 @@ export default function SiteScene({
       disposables.push(sprite);
 
       pts.forEach(([x, y, z]) => bounds.expandByPoint(new THREE.Vector3(x, y, z)));
-      zoneRefs.push({ zoneId: zone.id, line, padMesh, center });
+      zoneRefs.push({ zoneId: zone.id, line, padMesh, sprite, center });
     });
     zoneMetaRef.current = zoneRefs;
 
@@ -801,6 +812,7 @@ export default function SiteScene({
       disposables.push(markerGroup);
       deviceMarkerEntries.push({ markerGroup, beacon, px, pz });
     });
+    sensorGroupsRef.current = deviceMarkerEntries.map(e => e.markerGroup);
 
     function resize() {
       if (!host.clientWidth || !host.clientHeight) return;
@@ -1016,6 +1028,12 @@ export default function SiteScene({
       controls.dispose();
       cameraStateRef.current = null;
       zoneMetaRef.current = [];
+      sensorGroupsRef.current = [];
+      if (heatmapGroupRef.current) {
+        scene.remove(heatmapGroupRef.current);
+        heatmapGroupRef.current = null;
+      }
+      sceneRef.current = null;
       splatMeshes.forEach(m => { scene.remove(m); m.dispose(); });
       sparkRenderer?.dispose();
       disposables.forEach(obj => {
@@ -1059,14 +1077,73 @@ export default function SiteScene({
   }, [sceneReady, cameraMode, selectedZone]);
 
   useEffect(() => {
-    zoneMetaRef.current.forEach(({ zoneId, line, padMesh }) => {
+    zoneMetaRef.current.forEach(({ zoneId, line, padMesh, sprite }) => {
       const isSelected = selectedZone === zoneId;
       const showAll = selectedZone === 'ALL';
+      line.visible = showBoundaries;
+      if (sprite) sprite.visible = showLabels;
       line.material.color.set(isSelected ? '#ff6845' : `#${line.userData.baseColor}`);
       line.material.opacity = showAll ? 0.82 : isSelected ? 1 : 0.28;
-      padMesh.material.opacity = isSelected ? 0.08 : 0.0;
+
+      const RISK_COLORS = { LOW: '#22c55e', MODERATE: '#eab308', HIGH: '#f97316', CRITICAL: '#ef4444' };
+      const zRisk = dustRiskData?.zones?.find(zr => zr.zone_id === zoneId);
+      const lvl = heatmapLayer === 'PM10'
+        ? zRisk?.pm10_level
+        : heatmapLayer === 'PM25'
+          ? zRisk?.pm25_level
+          : zRisk?.combined_level;
+
+      if (showHeatmap && lvl && RISK_COLORS[lvl]) {
+        padMesh.visible = true;
+        padMesh.material.color.set(RISK_COLORS[lvl]);
+        const staleMult = zRisk?.freshness === 'LIVE' ? 1.0 : 0.65;
+        padMesh.material.opacity = (isSelected ? 0.42 : 0.28) * staleMult;
+      } else {
+        padMesh.visible = showBoundaries;
+        padMesh.material.color.set(`#${line.userData.baseColor}`);
+        padMesh.material.opacity = isSelected ? 0.08 : 0.0;
+      }
     });
-  }, [selectedZone, sceneReady, selectedDeviceId]);
+    sensorGroupsRef.current.forEach(g => {
+      g.visible = showSensors;
+    });
+
+    // Interpolated spatial grid + 3D wind arrow
+    const scene = sceneRef.current;
+    if (scene) {
+      if (heatmapGroupRef.current) {
+        scene.remove(heatmapGroupRef.current);
+        heatmapGroupRef.current.traverse?.(c => {
+          if (c.geometry) c.geometry.dispose();
+          if (c.material) c.material.dispose();
+        });
+        heatmapGroupRef.current = null;
+      }
+      const grp = new THREE.Group();
+      const RISK_COLORS = { LOW: '#22c55e', MODERATE: '#eab308', HIGH: '#f97316', CRITICAL: '#ef4444' };
+      if (showHeatmap && dustRiskData?.grid?.length) {
+        const discGeo = new THREE.CircleGeometry(4.8, 20);
+        discGeo.rotateX(-Math.PI / 2);
+        dustRiskData.grid.forEach(pt => {
+          const hex = RISK_COLORS[pt.combined_level];
+          if (!hex) return;
+          const mat = new THREE.MeshBasicMaterial({ color: hex, transparent: true, opacity: 0.16, depthWrite: false });
+          const m = new THREE.Mesh(discGeo, mat);
+          m.position.set(pt.x, 0.29, pt.z);
+          grp.add(m);
+        });
+      }
+      if (showWind && dustRiskData?.wind?.direction_deg != null) {
+        const rad = (dustRiskData.wind.direction_deg * Math.PI) / 180;
+        const dir = new THREE.Vector3(Math.sin(rad), 0, -Math.cos(rad)).normalize();
+        const len = Math.max(6, Math.min(16, (dustRiskData.wind.speed_kmh || 10) * 0.55));
+        const arrow = new THREE.ArrowHelper(dir, new THREE.Vector3(-18, 11, -14), len, 0x0ea5e9, 2.2, 1.4);
+        grp.add(arrow);
+      }
+      scene.add(grp);
+      heatmapGroupRef.current = grp;
+    }
+  }, [selectedZone, sceneReady, selectedDeviceId, showBoundaries, showSensors, showLabels, dustRiskData, showHeatmap, heatmapLayer, showWind]);
 
   return (
     <>

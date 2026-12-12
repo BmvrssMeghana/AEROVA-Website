@@ -1160,8 +1160,8 @@ function DevicesSubtab({ site, zones, devices, token, canEdit, onChanged }) {
     }
   }
 
-  const connectedCount = devices.filter(d => d.status === 'CONNECTED').length;
-  const staleCount = devices.filter(d => d.status === 'OFFLINE' && d.last_seen_at).length;
+  const connectedCount = devices.filter(d => d.status === 'CONNECTED' || d.status === 'ONLINE').length;
+  const staleCount = devices.filter(d => (d.status === 'OFFLINE' || d.status === 'INTERMITTENT') && d.last_seen_at).length;
   const offlineCount = devices.filter(d => d.status === 'NO DATA').length;
 
   return (

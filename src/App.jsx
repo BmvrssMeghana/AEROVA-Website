@@ -12,6 +12,7 @@ import './stitch-landing.css';
 import { AdminConsole, CustomerConsole, DriverApp, InvitationActivation, SiteWaterOperations } from './RoleDashboards.jsx';
 import SiteViewer from './SiteViewer.jsx';
 import SiteManagement from './SiteManagement.jsx';
+import CustomerProjectTwin from './CustomerProjectTwin.jsx';
 
 const API = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://localhost:8000' : '');
 const EMPTY_LIST = [];
@@ -1176,6 +1177,41 @@ export default function App() {
           setOnboardStep(0);
           go('setup');
         }}
+      />
+    );
+  }
+  if (route === 'app' && user?.role === 'CUSTOMER_MANAGER' && customerProject) {
+    return (
+      <CustomerProjectTwin
+        token={token}
+        user={user}
+        site={site}
+        sites={sites}
+        onSelectSite={selectSite}
+        onSiteUpdated={updated => {
+          setSite(updated);
+          setSites(curr => curr.map(s => (s.id === updated.id ? updated : s)));
+          setConfigVersion(v => v + 1);
+        }}
+        onExit={() => setCustomerProject(false)}
+      />
+    );
+  }
+  if (route === 'app' && user?.role === 'SITE_MANAGER') {
+    return (
+      <CustomerProjectTwin
+        token={token}
+        user={user}
+        site={site}
+        sites={sites}
+        onSelectSite={selectSite}
+        onSiteUpdated={updated => {
+          setSite(updated);
+          setSites(curr => curr.map(s => (s.id === updated.id ? updated : s)));
+          setConfigVersion(v => v + 1);
+        }}
+        onExit={null}
+        onLogout={logout}
       />
     );
   }
