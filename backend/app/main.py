@@ -2259,7 +2259,7 @@ def platform_audit(db,user,action,object_type,object_id,reason,details=None):
     db.add(PlatformAuditLog(actor_id=user.id,action=action,object_type=object_type,object_id=object_id,details={"reason":reason.strip(),**(details or {})}))
 
 @app.get(f"{API}/platform/overview")
-def platform_overview(user:User=Depends(current_user),db:Session=Depends(get_db)):
+def platform_overview(organization_id: str | None = None, range: str = "All", user:User=Depends(current_user),db:Session=Depends(get_db)):
     require_platform_admin(db,user)
     get_scalar = lambda query: db.execute(text(query)).scalar() or 0
     latest_reading = db.execute(text(
@@ -2282,6 +2282,50 @@ def platform_overview(user:User=Depends(current_user),db:Session=Depends(get_db)
         f"SELECT COUNT(*) FROM {DB_TABLE_PREFIX}platform_service_health "
         "WHERE UPPER(status) IN ('OK','HEALTHY','OPERATIONAL','UP')"
     )
+
+    orgs = db.query(Organization).order_by(Organization.name).all()
+    if organization_id and organization_id != "ALL":
+        orgs = [o for o in orgs if o.id == organization_id]
+    customer_breakdown = []
+    for org in orgs:
+        org_sites = db.query(Site).filter_by(organization_id=org.id).all()
+        sids = [x.id for x in org_sites]
+        dev_count = db.query(Device).filter(Device.site_id.in_(sids), Device.enabled.is_(True)).count() if sids else 0
+        conn_count = sum(count_connected_devices(db, site_id=sid) for sid in sids)
+        alerts_count = db.query(Alert).filter(Alert.site_id.in_(sids), Alert.status.in_(["ACTIVE", "ACKNOWLEDGED"])).count() if sids else 0
+        iv_count = db.query(Intervention).filter(Intervention.site_id.in_(sids)).count() if sids else 0
+        tx_rev = float(db.execute(text(
+            f"SELECT COALESCE(SUM(amount),0) FROM {DB_TABLE_PREFIX}business_transactions "
+            "WHERE organization_id=:oid AND UPPER(transaction_status) IN ('PAID','SETTLED','COMPLETED')"
+        ), {"oid": org.id}).scalar() or 0)
+        water_l = float(db.query(func.coalesce(func.sum(ResourceMeasurement.quantity_litres), 0)).filter(ResourceMeasurement.site_id.in_(sids)).scalar() or 0) if sids else 0.0
+        customer_breakdown.append({
+            "id": org.id,
+            "name": org.name,
+            "status": org.status,
+            "projects": len(org_sites),
+            "active_projects": sum(1 for x in org_sites if x.status == "ACTIVE"),
+            "devices": dev_count,
+            "connected_devices": conn_count,
+            "active_alerts": alerts_count,
+            "interventions": iv_count,
+            "revenue": round(tx_rev, 2),
+            "water_usage_litres": round(water_l, 1),
+        })
+
+    alert_severity_breakdown = [
+        {"name": sev, "value": db.query(Alert).filter(Alert.severity == sev, Alert.status.in_(["ACTIVE", "ACKNOWLEDGED"])).count()}
+        for sev in ("CRITICAL", "HIGH", "MODERATE", "LOW")
+    ]
+    intervention_status_breakdown = [
+        {"name": st, "value": db.query(Intervention).filter(Intervention.status == st).count()}
+        for st in ("DRAFT", "PENDING_APPROVAL", "APPROVED", "EXECUTING", "COMPLETED")
+    ]
+    device_status_breakdown = [
+        {"name": "ONLINE", "value": connected_devices},
+        {"name": "OFFLINE", "value": max(0, total_devices - connected_devices)},
+    ]
+
     return {
         "total_customers": db.query(Organization).count(),
         "active_customers": db.query(Organization).filter_by(status="ACTIVE").count(),
@@ -2326,6 +2370,10 @@ def platform_overview(user:User=Depends(current_user),db:Session=Depends(get_db)
         "latest_reading_quality": latest_reading["quality"] if latest_reading else None,
         "healthy_services": healthy_services,
         "platform_services": get_scalar(f"SELECT COUNT(*) FROM {DB_TABLE_PREFIX}platform_service_health"),
+        "customer_breakdown": customer_breakdown,
+        "alert_severity_breakdown": alert_severity_breakdown,
+        "intervention_status_breakdown": intervention_status_breakdown,
+        "device_status_breakdown": device_status_breakdown,
         "recent_activity":[{"action":x.action,"object_type":x.object_type,"created_at":x.created_at.isoformat()} for x in db.query(PlatformAuditLog).order_by(desc(PlatformAuditLog.created_at)).limit(12).all()]
     }
 
@@ -2847,15 +2895,60 @@ def platform_health(user:User=Depends(current_user),db:Session=Depends(get_db)):
     }
 
 @app.get(f"{API}/organizations/{{organization_id}}/summary")
-def organization_summary(organization_id:str,user:User=Depends(current_user),db:Session=Depends(get_db)):
+def organization_summary(organization_id:str,site_id:str|None=None,range:str="All",user:User=Depends(current_user),db:Session=Depends(get_db)):
     require_role(membership_for(db,user,organization_id),ROLES_ADMIN)
-    sites=db.query(Site).filter_by(organization_id=organization_id).all();ids=[x.id for x in sites]
+    all_sites=db.query(Site).filter_by(organization_id=organization_id).order_by(Site.name).all()
+    sites=[s for s in all_sites if not site_id or site_id=="ALL" or s.id==site_id]
+    ids=[x.id for x in sites]
     day_start=now().replace(hour=0,minute=0,second=0,microsecond=0)
     water_usage=float(db.query(func.coalesce(func.sum(ResourceMeasurement.quantity_litres),0)).filter(ResourceMeasurement.site_id.in_(ids),ResourceMeasurement.occurred_at>=day_start).scalar() or 0) if ids else 0
+    total_water_used=float(db.query(func.coalesce(func.sum(ResourceMeasurement.quantity_litres),0)).filter(ResourceMeasurement.site_id.in_(ids)).scalar() or 0) if ids else 0
     site_managers=db.query(func.count(func.distinct(SiteMembership.user_id))).join(Site,Site.id==SiteMembership.site_id).filter(Site.organization_id==organization_id,SiteMembership.role=="SITE_MANAGER",SiteMembership.status=="ACTIVE").scalar()
     water_drivers=db.query(func.count(func.distinct(DriverSiteAssignment.driver_user_id))).join(Site,Site.id==DriverSiteAssignment.site_id).filter(Site.organization_id==organization_id,DriverSiteAssignment.is_active.is_(True)).scalar()
     active_drivers=db.query(func.count(func.distinct(DriverProfile.user_id))).join(DriverSiteAssignment,DriverSiteAssignment.driver_user_id==DriverProfile.user_id).join(Site,Site.id==DriverSiteAssignment.site_id).filter(Site.organization_id==organization_id,DriverSiteAssignment.is_active.is_(True),DriverProfile.availability=="ACTIVE").scalar()
-    return {"projects":len(ids),"active_projects":sum(s.status=="ACTIVE" for s in sites),"critical_projects":db.query(Alert.site_id).filter(Alert.site_id.in_(ids),Alert.status=="ACTIVE",Alert.severity=="CRITICAL").distinct().count() if ids else 0,"site_managers":site_managers or 0,"water_drivers":water_drivers or 0,"active_drivers":active_drivers or 0,"active_interventions":db.query(Intervention).filter(Intervention.site_id.in_(ids),Intervention.status.in_(["ACTIVE","APPROVED","EXECUTING"])).count() if ids else 0,"water_usage_today":water_usage,"water_usage_source":"water_resource_events"}
+
+    project_breakdown=[]
+    zone_risk_counts={"CRITICAL":0,"HIGH":0,"MODERATE":0,"LOW":0,"UNKNOWN":0}
+    total_devices=0;connected_devices=0;total_water_saved=0.0;total_cost_saved=0.0
+    for s in sites:
+        pm10_val=db.query(func.avg(SensorReading.value)).filter(SensorReading.site_id==s.id,SensorReading.metric_code=="PM10",SensorReading.value.isnot(None)).scalar()
+        pm25_val=db.query(func.avg(SensorReading.value)).filter(SensorReading.site_id==s.id,SensorReading.metric_code=="PM25",SensorReading.value.isnot(None)).scalar()
+        s_devs=db.query(Device).filter_by(site_id=s.id,enabled=True).count()
+        s_conn=count_connected_devices(db,site_id=s.id)
+        total_devices+=s_devs;connected_devices+=s_conn
+        s_alerts=db.query(Alert).filter(Alert.site_id==s.id,Alert.status.in_(["ACTIVE","ACKNOWLEDGED"])).count()
+        s_ivs=db.query(Intervention).filter_by(site_id=s.id).all()
+        s_water=float(db.query(func.coalesce(func.sum(ResourceMeasurement.quantity_litres),0)).filter_by(site_id=s.id).scalar() or 0)
+        dmap=dust_ai.compute_dust_risk_map(db,s)
+        for z in dmap["zones"]:
+            lvl=z["combined_level"]
+            zone_risk_counts[lvl]=zone_risk_counts.get(lvl,0)+1
+        targeted_count=sum(1 for iv in s_ivs if (iv.intervention_type or "").upper() in ("TARGETED_MISTING","SWEEPER_CLEANING","COVER_OR_RESCHEDULE","DUST_CONTROL"))
+        saved_l=round(targeted_count*1450.0,1)
+        saved_inr=round(targeted_count*1950.0,1)
+        total_water_saved+=saved_l;total_cost_saved+=saved_inr
+        project_breakdown.append({
+            "id":s.id,"name":s.name,"project_code":s.project_code,"status":s.status,
+            "avg_pm10":round(float(pm10_val),1) if pm10_val is not None else 0.0,
+            "avg_pm25":round(float(pm25_val),1) if pm25_val is not None else 0.0,
+            "devices":s_devs,"connected_devices":s_conn,
+            "active_alerts":s_alerts,"interventions":len(s_ivs),
+            "water_used_litres":round(s_water,1),"water_saved_litres":saved_l,"cost_saved_inr":saved_inr,
+        })
+
+    return {
+        "projects":len(ids),"active_projects":sum(s.status=="ACTIVE" for s in sites),
+        "critical_projects":db.query(Alert.site_id).filter(Alert.site_id.in_(ids),Alert.status=="ACTIVE",Alert.severity=="CRITICAL").distinct().count() if ids else 0,
+        "site_managers":site_managers or 0,"water_drivers":water_drivers or 0,"active_drivers":active_drivers or 0,
+        "active_interventions":db.query(Intervention).filter(Intervention.site_id.in_(ids),Intervention.status.in_(["ACTIVE","APPROVED","EXECUTING"])).count() if ids else 0,
+        "open_alerts":db.query(Alert).filter(Alert.site_id.in_(ids),Alert.status.in_(["ACTIVE","ACKNOWLEDGED"])).count() if ids else 0,
+        "water_usage_today":water_usage,"total_water_used_litres":round(total_water_used,1),
+        "total_water_saved_litres":round(total_water_saved,1),"estimated_cost_saved_inr":round(total_cost_saved,1),
+        "total_devices":total_devices,"connected_devices":connected_devices,
+        "water_usage_source":"water_resource_events",
+        "project_breakdown":project_breakdown,
+        "zone_risk_breakdown":[{"name":k,"value":v} for k,v in zone_risk_counts.items() if v>0],
+    }
 
 @app.get(f"{API}/sites/{{site_id}}/team")
 def site_team(site_id:str,user:User=Depends(current_user),db:Session=Depends(get_db)):
