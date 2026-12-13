@@ -9,6 +9,8 @@ import {
   XAxis, YAxis, CartesianGrid, Tooltip, Legend
 } from 'recharts';
 import './RoleDashboards.css';
+import AdminOverviewDashboard from './AdminOverviewDashboard.jsx';
+import CustomerOverviewDashboard from './CustomerOverviewDashboard.jsx';
 import logo from '../Logo.png';
 
 const API = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://localhost:8000' : '');
@@ -612,149 +614,7 @@ export function AdminConsole({ token, user, onLogout }) {
       {error && <div className="role-message"><AlertCircle size={16} />{error}</div>}
 
       {active === 'overview' && (
-        <>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, gap: 12, flexWrap: 'wrap' }}>
-            <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
-              <select
-                className="role-select"
-                value={adminOrgFilter}
-                onChange={e => setAdminOrgFilter(e.target.value)}
-                aria-label="Filter by customer"
-              >
-                <option value="ALL">All customer organisations</option>
-                {(data?.customer_breakdown || []).map(c => (
-                  <option key={c.id} value={c.id}>{c.name}</option>
-                ))}
-              </select>
-            </div>
-            <span style={{ fontSize: 12.5, fontWeight: 700, color: '#17645f' }}>
-              Fleet Online: {data?.connected_devices ?? 0} / {data?.total_devices ?? 0} devices
-            </span>
-          </div>
-
-          <div className="role-stats">
-            <Stat label="Customer organisations" value={data?.total_customers} icon={Building2} foot={`${data?.active_customers ?? 0} active contracts`} />
-            <Stat label="Active projects" value={data?.active_projects} icon={ClipboardList} foot={`${data?.total_projects ?? 0} total sites`} />
-            <Stat
-              label="Platform revenue"
-              value={data?.revenue != null
-                ? `${data.revenue_currency === 'INR' ? '₹' : `${data.revenue_currency} `}${Number(data.revenue).toLocaleString()}`
-                : '₹0'}
-              icon={Gauge}
-              foot={`${data?.business_transactions ?? 0} settled transactions`}
-            />
-            <Stat label="Connected fleet" value={`${data?.connected_devices ?? 0}/${data?.total_devices ?? 0}`} icon={Radio} foot={`${data?.offline_devices ?? 0} offline`} />
-            <Stat label="Open service requests" value={data?.open_service_requests} icon={ClipboardList} foot={`${data?.service_providers ?? 0} active providers`} />
-            <Stat label="Active alerts" value={data?.active_alerts} icon={AlertCircle} foot={`${data?.critical_alert_sites ?? 0} critical sites`} />
-            <Stat label="Active interventions" value={data?.active_interventions} icon={Activity} foot={`${data?.deployed_equipment ?? 0} equipment units`} />
-            <Stat
-              label="Recorded water usage"
-              value={data?.water_usage_litres != null ? `${Number(data.water_usage_litres).toLocaleString()} L` : '0 L'}
-              icon={Droplets}
-              foot={data?.water_usage_by_source?.map((row) => `${row.source}: ${Number(row.quantity_litres).toLocaleString()} L`).join(' · ') || 'Platform total'}
-            />
-          </div>
-
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 16, marginBottom: 18 }}>
-            <section className="role-panel" style={{ marginBottom: 0 }}>
-              <h2 style={{ marginBottom: 10 }}>Customer Revenue &amp; Device Footprint</h2>
-              <div style={{ width: '100%', height: 240 }}>
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={data?.customer_breakdown || []}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                    <XAxis dataKey="name" tick={{ fontSize: 11, fill: '#35544d' }} />
-                    <YAxis tick={{ fontSize: 11, fill: '#35544d' }} />
-                    <Tooltip />
-                    <Legend />
-                    <Bar dataKey="revenue" name="Revenue" fill="#17645f" radius={[6, 6, 0, 0]} />
-                    <Bar dataKey="connected_devices" name="Online Devices" fill="#ff6845" radius={[6, 6, 0, 0]} />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-            </section>
-
-            <section className="role-panel" style={{ marginBottom: 0 }}>
-              <h2 style={{ marginBottom: 10 }}>Platform Alert Severity Mix</h2>
-              <div style={{ width: '100%', height: 240 }}>
-                <ResponsiveContainer width="100%" height="100%">
-                  <PieChart>
-                    <Pie
-                      data={(data?.alert_severity_breakdown || []).filter(x => x.value > 0)}
-                      dataKey="value"
-                      nameKey="name"
-                      cx="50%"
-                      cy="50%"
-                      innerRadius={52}
-                      outerRadius={82}
-                      paddingAngle={3}
-                    >
-                      {(data?.alert_severity_breakdown || []).filter(x => x.value > 0).map(entry => {
-                        const mapColor = { CRITICAL: '#ef4444', HIGH: '#f97316', MODERATE: '#eab308', LOW: '#16a34a' };
-                        return <Cell key={entry.name} fill={mapColor[entry.name] || '#17645f'} />;
-                      })}
-                    </Pie>
-                    <Tooltip />
-                    <Legend />
-                  </PieChart>
-                </ResponsiveContainer>
-              </div>
-            </section>
-
-            <section className="role-panel" style={{ marginBottom: 0 }}>
-              <h2 style={{ marginBottom: 10 }}>Intervention Pipeline</h2>
-              <div style={{ width: '100%', height: 240 }}>
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={data?.intervention_status_breakdown || []}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                    <XAxis dataKey="name" tick={{ fontSize: 10, fill: '#35544d' }} />
-                    <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: '#35544d' }} />
-                    <Tooltip />
-                    <Bar dataKey="value" name="Interventions" fill="#23605b" radius={[6, 6, 0, 0]} />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-            </section>
-          </div>
-
-          <section className="role-panel" style={{ marginBottom: 18 }}>
-            <h2>Customer Business Scorecard</h2>
-            <Table
-              columns={['Organisation', 'Status', 'Projects', 'Online Devices', 'Open Alerts', 'Interventions', 'Revenue']}
-              rows={(data?.customer_breakdown || []).map(c => ({
-                id: c.id,
-                cells: [
-                  <b key="n">{c.name}</b>,
-                  <Status key="s">{c.status}</Status>,
-                  `${c.active_projects}/${c.projects}`,
-                  `${c.connected_devices}/${c.devices}`,
-                  c.active_alerts,
-                  c.interventions,
-                  `₹${Number(c.revenue || 0).toLocaleString()}`,
-                ],
-              }))}
-              empty="No customer records found."
-            />
-          </section>
-
-          <section className="role-panel">
-            <h2>Audited platform activity</h2>
-            <div className="role-activity-list">
-              {data?.recent_activity?.length ? (
-                data.recent_activity.map((a, i) => (
-                  <div className="role-activity" key={i}>
-                    <i />
-                    <span>
-                      <b>{a.action.replaceAll('_', ' ')}</b>
-                      <small>{a.object_type} · {new Date(a.created_at).toLocaleString()}</small>
-                    </span>
-                  </div>
-                ))
-              ) : (
-                <p className="role-muted">No audited platform actions recorded yet.</p>
-              )}
-            </div>
-          </section>
-        </>
+        <AdminOverviewDashboard token={token} onNavigate={setActive} />
       )}
 
       {active === 'customers_projects' && (
@@ -1448,94 +1308,12 @@ export function CustomerConsole({ token, user, sites, onLogout, onOpenSite, onCr
 
       {active === 'overview' && (
         <>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, gap: 12, flexWrap: 'wrap' }}>
-            <select
-              className="role-select"
-              value={overviewSiteFilter}
-              onChange={e => setOverviewSiteFilter(e.target.value)}
-              aria-label="Filter portfolio by project"
-            >
-              <option value="ALL">All managed projects ({sites.length})</option>
-              {sites.map(s => <option key={s.id} value={s.id}>{s.name} ({s.project_code})</option>)}
-            </select>
-            <span style={{ fontSize: 12.5, fontWeight: 700, color: '#17645f' }}>
-              Connected Sensors: {summary?.connected_devices ?? 0} / {summary?.total_devices ?? 0}
-            </span>
-          </div>
-
-          <div className="role-stats">
-            <Stat label="Active projects" value={summary?.active_projects} icon={Building2} foot={`${summary?.projects ?? 0} in scope`} />
-            <Stat label="Connected sensors" value={`${summary?.connected_devices ?? 0}/${summary?.total_devices ?? 0}`} icon={Radio} foot="Live telemetry fleet" />
-            <Stat label="Estimated water saved" value={`${Number(summary?.total_water_saved_litres ?? 0).toLocaleString()} L`} icon={Droplets} foot="Targeted vs site-wide baseline" />
-            <Stat label="Estimated cost savings" value={`₹${Number(summary?.estimated_cost_saved_inr ?? 0).toLocaleString()}`} icon={Gauge} foot="Resource optimisation impact" />
-            <Stat label="Critical alert projects" value={summary?.critical_projects} icon={AlertCircle} foot={`${summary?.open_alerts ?? 0} open alerts`} />
-            <Stat label="Active interventions" value={summary?.active_interventions} icon={Activity} foot="Across managed sites" />
-            <Stat label="Site Managers" value={summary?.site_managers} icon={Users} />
-            <Stat label="Water Drivers" value={`${summary?.active_drivers ?? 0}/${summary?.water_drivers ?? 0}`} icon={CheckCircle2} foot="Active / total assigned" />
-          </div>
-
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 16, marginBottom: 18 }}>
-            <section className="role-panel" style={{ marginBottom: 0 }}>
-              <h2 style={{ marginBottom: 10 }}>Project Dust Exposure (PM10 vs PM2.5)</h2>
-              <div style={{ width: '100%', height: 240 }}>
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={summary?.project_breakdown || []}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                    <XAxis dataKey="project_code" tick={{ fontSize: 11, fill: '#35544d' }} />
-                    <YAxis tick={{ fontSize: 11, fill: '#35544d' }} />
-                    <Tooltip />
-                    <Legend />
-                    <Bar dataKey="avg_pm10" name="Avg PM10 (µg/m³)" fill="#ff6845" radius={[6, 6, 0, 0]} />
-                    <Bar dataKey="avg_pm25" name="Avg PM2.5 (µg/m³)" fill="#17645f" radius={[6, 6, 0, 0]} />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-            </section>
-
-            <section className="role-panel" style={{ marginBottom: 0 }}>
-              <h2 style={{ marginBottom: 10 }}>Water Used vs Resource Savings (L)</h2>
-              <div style={{ width: '100%', height: 240 }}>
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={summary?.project_breakdown || []}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                    <XAxis dataKey="project_code" tick={{ fontSize: 11, fill: '#35544d' }} />
-                    <YAxis tick={{ fontSize: 11, fill: '#35544d' }} />
-                    <Tooltip />
-                    <Legend />
-                    <Bar dataKey="water_used_litres" name="Water Used (L)" fill="#0ea5e9" radius={[6, 6, 0, 0]} />
-                    <Bar dataKey="water_saved_litres" name="Water Saved (L)" fill="#16a34a" radius={[6, 6, 0, 0]} />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-            </section>
-
-            <section className="role-panel" style={{ marginBottom: 0 }}>
-              <h2 style={{ marginBottom: 10 }}>Portfolio Zone Risk Distribution</h2>
-              <div style={{ width: '100%', height: 240 }}>
-                <ResponsiveContainer width="100%" height="100%">
-                  <PieChart>
-                    <Pie
-                      data={summary?.zone_risk_breakdown || []}
-                      dataKey="value"
-                      nameKey="name"
-                      cx="50%"
-                      cy="50%"
-                      innerRadius={52}
-                      outerRadius={82}
-                      paddingAngle={3}
-                    >
-                      {(summary?.zone_risk_breakdown || []).map(entry => {
-                        const mapColor = { CRITICAL: '#ef4444', HIGH: '#f97316', MODERATE: '#eab308', LOW: '#16a34a', UNKNOWN: '#64748b' };
-                        return <Cell key={entry.name} fill={mapColor[entry.name] || '#17645f'} />;
-                      })}
-                    </Pie>
-                    <Tooltip />
-                    <Legend />
-                  </PieChart>
-                </ResponsiveContainer>
-              </div>
-            </section>
-          </div>
+          <CustomerOverviewDashboard
+            token={token}
+            organizationId={orgId}
+            sites={sites}
+            onOpenSite={onOpenSite}
+          />
 
           <section className="role-panel">
             <h2>Managed Projects Portfolio</h2>

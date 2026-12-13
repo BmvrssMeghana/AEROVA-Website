@@ -16,7 +16,7 @@ from .models import (Alert, AlertNote, AuditLog, DemoRequest, Device, DriverProf
                      SiteMapConfig, SiteMembership, TelemetryEvent, User, Zone, ZoneThreshold, now)
 from .schemas import AlertAction, CustomerCreate, DemoRequestCreate, DeviceProvision, InterventionCreate, InvitationAccept, InvitationActivation, InvitationCreate, Login, PlatformInvitationCreate, PlatformUserAssignmentUpdate, Signup, SiteAssignments, SiteCreate, Telemetry, WaterTaskCreate, WaterTaskOfferCreate, WaterTaskTransition, ZoneCreate
 from .security import current_user, create_access_token, hash_password, membership_for, platform_admin, require_platform_admin, require_role, site_for_user, verify_password
-from . import wokwi_bridge, dust_ai, ai_providers
+from . import wokwi_bridge, dust_ai, ai_providers, bi_analytics
 
 app = FastAPI(title="AEROVA API", version="1.0.0", openapi_url="/api/v1/openapi.json", docs_url="/api/v1/docs")
 allowed_origins = [origin.strip() for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if origin.strip()]
@@ -2832,6 +2832,16 @@ def platform_user_status(user_id:str,body:dict[str,str],user:User=Depends(curren
     state=body.get("status");reason=body.get("reason","")
     if state not in ("ACTIVE","DISABLED"):raise HTTPException(422,"Status must be ACTIVE or DISABLED")
     target.status=state;target.is_active=state=="ACTIVE";platform_audit(db,user,"USER_STATUS_CHANGED","user",target.id,reason,{"status":state});db.commit();return {"id":target.id,"status":state}
+
+@app.get(f"{API}/platform/bi-overview")
+def platform_bi_overview(organization_id: str | None = None, site_id: str | None = None, range: str = "All", user: User = Depends(current_user), db: Session = Depends(get_db)):
+    require_platform_admin(db, user)
+    return bi_analytics.compute_admin_bi(db, DB_TABLE_PREFIX, organization_id=organization_id, site_id=site_id, range_key=range)
+
+@app.get(f"{API}/organizations/{{organization_id}}/bi-overview")
+def organization_bi_overview(organization_id: str, site_id: str | None = None, zone_id: str | None = None, range: str = "All", user: User = Depends(current_user), db: Session = Depends(get_db)):
+    require_role(membership_for(db, user, organization_id), ROLES_ADMIN)
+    return bi_analytics.compute_customer_bi(db, organization_id, site_id=site_id, zone_id=zone_id, range_key=range)
 
 @app.get(f"{API}/platform/ai-config")
 def get_platform_ai_config(user: User = Depends(current_user), db: Session = Depends(get_db)):
